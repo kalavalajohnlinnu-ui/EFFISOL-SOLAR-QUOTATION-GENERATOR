@@ -9,7 +9,7 @@ binding = "ASSETS"
 [[d1_databases]]
 binding = "DB"
 database_name = "effisol-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "05382d6d-c0cc-4a78-a8a2-5d53c287b936"
 
 [vars]
 CF_ACCESS_TEAM_DOMAIN = "yourteam.cloudflareaccess.com"

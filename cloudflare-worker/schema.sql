@@ -59,4 +59,5 @@ INSERT OR IGNORE INTO pricing_rules (system_type, base_rate_per_kw, cost_floor_p
 
 -- Seed initial Owner account (replace email with actual Owner email)
 INSERT OR IGNORE INTO staff (id, email, name, role, discount_cap, active, created_at, updated_at) VALUES
-    ('staff-owner-1', 'admin@effisol.in', 'Owner Admin', 'owner', 100.0, 1, datetime('now'), datetime('now'));
+    ('staff-owner-1', 'admin@effisol.in', 'Owner Admin', 'owner', 100.0, 1, datetime('now'), datetime('now')),
+    ('staff-owner-2', 'kalavalajohnlinnu@gmail.com', 'Primary Owner', 'owner', 100.0, 1, datetime('now'), datetime('now'));
