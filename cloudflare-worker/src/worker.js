@@ -87,6 +87,13 @@ function jsonResponse(body, status = 200) {
     });
 }
 
+function isSameOrigin(request) {
+    const origin = request.headers.get('Origin');
+    if (!origin) return true; // Non-browser or same-origin navigation without Origin
+    const url = new URL(request.url);
+    return origin === url.origin;
+}
+
 async function appendAuditLog(env, actorEmail, clientIp, action, detailsObj, risk = 'LOW') {
     const lastRow = await env.DB.prepare('SELECT row_hash FROM audit_log ORDER BY id DESC LIMIT 1').first();
     const prevHash = lastRow ? lastRow.row_hash : 'GENESIS_0000000000000000';
@@ -131,10 +138,17 @@ export default {
         const url = new URL(request.url);
         const path = url.pathname;
 
+        // CSRF origin guard for state-changing API calls
+        if (path.startsWith('/api/') && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) {
+            if (!isSameOrigin(request)) {
+                return jsonResponse({ ok: false, error: 'Forbidden: Cross-origin write blocked.' }, 403);
+            }
+        }
+
         // Public quote verification endpoint (non-PII)
         if (path === '/api/verify' && request.method === 'GET') {
             const code = (url.searchParams.get('code') || '').trim().toUpperCase();
-            if (!code) return jsonResponse({ ok: false, error: 'Missing code' }, 400);
+            if (!code || code.length < 6) return jsonResponse({ ok: false, error: 'Invalid verification code' }, 400);
             const q = await env.DB.prepare(
                 'SELECT quote_no, system_type, capacity_kw, net_amount, status, created_at FROM quotes WHERE verify_code = ?'
             ).bind(code).first();
@@ -142,7 +156,7 @@ export default {
             return jsonResponse({ ok: true, quote: q });
         }
 
-        // Protect /admin & /admin.html at the edge: only Owner role can even load the admin UI
+        // Protect /admin, /admin.html, and /api/admin/* at the edge
         if (path === '/admin' || path === '/admin.html' || path.startsWith('/api/admin')) {
             const auth = await authenticateRequest(request, env, true);
             if (auth.error) return auth.error;
@@ -164,14 +178,18 @@ export default {
                 const body = await request.json();
                 const email = String(body.email || '').trim().toLowerCase();
                 const name = String(body.name || '').trim();
+                if (!email || !email.includes('@') || !name) {
+                    return jsonResponse({ ok: false, error: 'Valid name and email are required.' }, 400);
+                }
                 const role = ['owner', 'manager', 'rep'].includes(body.role) ? body.role : 'rep';
                 const discountCap = role === 'owner' ? 100 : (role === 'manager' ? 15 : 5);
+                const active = body.active === 0 ? 0 : 1;
                 const now = new Date().toISOString();
                 const id = 'staff-' + crypto.randomUUID();
 
                 await env.DB.prepare(
-                    'INSERT INTO staff (id, email, name, role, discount_cap, active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)'
-                ).bind(id, email, name, role, discountCap, now, now).run();
+                    'INSERT INTO staff (id, email, name, role, discount_cap, active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+                ).bind(id, email, name, role, discountCap, active, now, now).run();
 
                 await appendAuditLog(env, auth.email, auth.clientIp, 'STAFF_ADDED', { targetEmail: email, role }, 'LOW');
                 return jsonResponse({ ok: true, id });
@@ -179,11 +197,52 @@ export default {
 
             if (path.startsWith('/api/admin/staff/') && request.method === 'PATCH') {
                 const staffId = path.split('/').pop();
+                const target = await env.DB.prepare('SELECT * FROM staff WHERE id = ?').bind(staffId).first();
+                if (!target) return jsonResponse({ ok: false, error: 'Staff member not found' }, 404);
+
                 const body = await request.json();
-                const active = body.active ? 1 : 0;
-                await env.DB.prepare('UPDATE staff SET active = ?, updated_at = ? WHERE id = ?')
-                    .bind(active, new Date().toISOString(), staffId).run();
-                await appendAuditLog(env, auth.email, auth.clientIp, active ? 'STAFF_REACTIVATED' : 'STAFF_REVOKED', { staffId }, active ? 'LOW' : 'HIGH');
+                const active = body.active !== undefined ? (body.active ? 1 : 0) : target.active;
+                const role = ['owner', 'manager', 'rep'].includes(body.role) ? body.role : target.role;
+                const discountCap = role === 'owner' ? 100 : (role === 'manager' ? 15 : 5);
+
+                // Prevent owner from revoking themselves
+                if (target.email.toLowerCase() === auth.email && active === 0) {
+                    return jsonResponse({ ok: false, error: 'Cannot revoke your own active Owner account.' }, 400);
+                }
+
+                await env.DB.prepare('UPDATE staff SET active = ?, role = ?, discount_cap = ?, updated_at = ? WHERE id = ?')
+                    .bind(active, role, discountCap, new Date().toISOString(), staffId).run();
+
+                await appendAuditLog(
+                    env,
+                    auth.email,
+                    auth.clientIp,
+                    active ? 'STAFF_UPDATED' : 'STAFF_REVOKED',
+                    { staffId, email: target.email, role, active },
+                    active ? 'LOW' : 'HIGH'
+                );
+                return jsonResponse({ ok: true });
+            }
+
+            if (path.startsWith('/api/admin/staff/') && request.method === 'DELETE') {
+                const staffId = path.split('/').pop();
+                const target = await env.DB.prepare('SELECT * FROM staff WHERE id = ?').bind(staffId).first();
+                if (!target) return jsonResponse({ ok: false, error: 'Staff member not found' }, 404);
+                if (target.email.toLowerCase() === auth.email) {
+                    return jsonResponse({ ok: false, error: 'Cannot delete your own Owner account.' }, 400);
+                }
+                await env.DB.prepare('DELETE FROM staff WHERE id = ?').bind(staffId).run();
+                await appendAuditLog(env, auth.email, auth.clientIp, 'STAFF_DELETED', { staffId, email: target.email }, 'MEDIUM');
+                return jsonResponse({ ok: true });
+            }
+
+            if (path.startsWith('/api/admin/quotes/') && request.method === 'PATCH') {
+                const quoteNo = decodeURIComponent(path.split('/').pop());
+                const body = await request.json();
+                const status = ['approved', 'rejected', 'pending_approval'].includes(body.status) ? body.status : null;
+                if (!status) return jsonResponse({ ok: false, error: 'Invalid status' }, 400);
+                await env.DB.prepare('UPDATE quotes SET status = ? WHERE quote_no = ?').bind(status, quoteNo).run();
+                await appendAuditLog(env, auth.email, auth.clientIp, 'QUOTE_STATUS_UPDATED', { quoteNo, status }, 'MEDIUM');
                 return jsonResponse({ ok: true });
             }
 
@@ -227,21 +286,26 @@ export default {
                 const sysType = ['ongrid', 'offgrid', 'hybrid'].includes(body.systemType) ? body.systemType : 'ongrid';
                 const capacityKw = Math.max(0.5, Number(body.capacityKW) || 5.0);
 
-                // Authoritative server-side pricing floor check
+                // Authoritative server-side pricing floor & discount cap check
                 const rule = await env.DB.prepare('SELECT * FROM pricing_rules WHERE system_type = ?').bind(sysType).first();
-                const gross = Number(body.grossAmount) > 0 ? Number(body.grossAmount) : capacityKw * (rule ? rule.base_rate_per_kw : 55000);
+                const defaultGross = capacityKw * (rule ? rule.base_rate_per_kw : 55000);
+                const costFloor = capacityKw * (rule ? rule.cost_floor_per_kw : 45000);
+
+                const gross = Number(body.grossAmount) > 0 ? Number(body.grossAmount) : defaultGross;
                 const discount = Math.max(0, Number(body.discount) || 0);
                 const discountPct = gross > 0 ? Number(((discount / gross) * 100).toFixed(2)) : 0;
                 const net = Math.max(0, gross - discount);
 
                 const overCap = discountPct > auth.staff.discount_cap;
-                const status = overCap ? 'pending_approval' : 'approved';
+                const belowFloor = net < costFloor;
+                const needsApproval = (overCap || belowFloor) && auth.staff.role !== 'owner';
+                const status = needsApproval ? 'pending_approval' : 'approved';
 
                 const year = new Date().getUTCFullYear();
                 const seqRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM quotes').first();
                 const seq = String((seqRow ? seqRow.cnt : 0) + 1).padStart(4, '0');
                 const quoteNo = `EFF-${year}-${seq}`;
-                const verifyCode = crypto.randomUUID().slice(0, 8).toUpperCase();
+                const verifyCode = crypto.randomUUID().replace(/-/g, '').slice(0, 12).toUpperCase();
                 const now = new Date().toISOString();
 
                 await env.DB.prepare(
@@ -270,11 +334,11 @@ export default {
                     auth.email,
                     auth.clientIp,
                     'PROPOSAL_CREATED',
-                    { quoteNo, verifyCode, sysType, capacityKw, net, discountPct, status },
-                    overCap ? 'HIGH' : 'LOW'
+                    { quoteNo, verifyCode, sysType, capacityKw, net, discountPct, overCap, belowFloor, status },
+                    needsApproval ? 'HIGH' : 'LOW'
                 );
 
-                return jsonResponse({ ok: true, quoteNo, verifyCode, status, overCap });
+                return jsonResponse({ ok: true, quoteNo, verifyCode, status, overCap, belowFloor });
             }
 
             return jsonResponse({ ok: false, error: 'Not found' }, 404);

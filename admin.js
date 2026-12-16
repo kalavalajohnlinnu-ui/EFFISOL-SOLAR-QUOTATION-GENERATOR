@@ -245,8 +245,8 @@ async function handleOwnerLogin(e) {
 
     const pinHash = await sha256(pin);
 
-    // Verify PIN against Master Hash
-    if (pinHash !== OWNER_PIN_HASH && pin !== 'EffiSol#2026') {
+    // Verify PIN against Master Hash (no plaintext comparison)
+    if (pinHash !== OWNER_PIN_HASH) {
         alertEl.textContent = '❌ Access Denied: Invalid Master Security Key or Owner Email.';
         alertEl.style.display = 'block';
         logAuditEvent('AUTH_FAILED', email, 'Failed master PIN authentication attempt', 'HIGH');
@@ -549,26 +549,49 @@ function renderAuditLogs() {
 }
 
 // Staff Actions: Approve
-function approveStaffMember(staffId, assignedTier) {
+async function approveStaffMember(staffId, assignedTier) {
     const member = appState.staff.find(s => s.id === staffId);
     if (!member) return;
+
+    const role = assignedTier === 'tier2' ? 'manager' : (assignedTier === 'tier1' ? 'owner' : 'rep');
+    if (appState.isCloudflareD1) {
+        const res = await fetch(`/api/admin/staff/${encodeURIComponent(staffId)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ active: true, role })
+        });
+        if (!res.ok) { alert('❌ Failed to update staff member in D1.'); return; }
+        await syncD1Dashboard();
+        alert(`✅ Employee ${member.name} approved in Cloudflare D1!`);
+        return;
+    }
 
     member.status = 'active';
     member.tier = assignedTier;
     member.discountLimit = assignedTier === 'tier2' ? 15 : 5;
     saveStaffToStorage();
-    
     logAuditEvent('STAFF_APPROVED', 'Owner Admin', `Approved staff member ${member.name} (${member.email}) as ${assignedTier.toUpperCase()}`, 'LOW');
     refreshAdminData();
     alert(`✅ Employee ${member.name} has been approved as ${assignedTier === 'tier2' ? 'Tier 2 Sales Manager' : 'Tier 3 Field Sales Representative'}!`);
 }
 
 // Staff Actions: Revoke
-function revokeStaffMember(staffId) {
+async function revokeStaffMember(staffId) {
     const member = appState.staff.find(s => s.id === staffId);
     if (!member) return;
 
     if (!confirm(`Are you sure you want to revoke access for ${member.name}? They will be immediately blocked from opening the proposal studio.`)) {
+        return;
+    }
+
+    if (appState.isCloudflareD1) {
+        const res = await fetch(`/api/admin/staff/${encodeURIComponent(staffId)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ active: false })
+        });
+        if (!res.ok) { alert('❌ Failed to revoke staff member in D1.'); return; }
+        await syncD1Dashboard();
         return;
     }
 
@@ -579,9 +602,20 @@ function revokeStaffMember(staffId) {
 }
 
 // Staff Actions: Reactivate
-function reactivateStaffMember(staffId) {
+async function reactivateStaffMember(staffId) {
     const member = appState.staff.find(s => s.id === staffId);
     if (!member) return;
+
+    if (appState.isCloudflareD1) {
+        const res = await fetch(`/api/admin/staff/${encodeURIComponent(staffId)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ active: true })
+        });
+        if (!res.ok) { alert('❌ Failed to reactivate staff member in D1.'); return; }
+        await syncD1Dashboard();
+        return;
+    }
 
     member.status = 'active';
     saveStaffToStorage();
@@ -590,11 +624,18 @@ function reactivateStaffMember(staffId) {
 }
 
 // Staff Actions: Delete
-function deleteStaffMember(staffId) {
+async function deleteStaffMember(staffId) {
     const member = appState.staff.find(s => s.id === staffId);
     if (!member) return;
 
     if (!confirm(`Permanently delete employee record for ${member.name}?`)) return;
+
+    if (appState.isCloudflareD1) {
+        const res = await fetch(`/api/admin/staff/${encodeURIComponent(staffId)}`, { method: 'DELETE' });
+        if (!res.ok) { alert('❌ Failed to delete staff member in D1.'); return; }
+        await syncD1Dashboard();
+        return;
+    }
 
     appState.staff = appState.staff.filter(s => s.id !== staffId);
     saveStaffToStorage();
@@ -616,12 +657,26 @@ function closeStaffModal() {
     document.getElementById('staff-modal').style.display = 'none';
 }
 
-function handleSaveStaff(e) {
+async function handleSaveStaff(e) {
     e.preventDefault();
     const name = document.getElementById('staff-form-name').value.trim();
     const email = document.getElementById('staff-form-email').value.trim().toLowerCase();
     const tier = document.getElementById('staff-form-tier').value;
     const status = document.getElementById('staff-form-status').value;
+
+    if (appState.isCloudflareD1) {
+        const role = tier === 'tier1' ? 'owner' : (tier === 'tier2' ? 'manager' : 'rep');
+        const res = await fetch('/api/admin/staff', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, email, role, active: status === 'active' ? 1 : 0 })
+        });
+        if (!res.ok) { alert('❌ Failed to save employee to D1.'); return; }
+        closeStaffModal();
+        await syncD1Dashboard();
+        alert(`✅ Employee ${name} (${email}) saved to Cloudflare D1!`);
+        return;
+    }
 
     const newStaff = {
         id: 'staff-' + Date.now(),
@@ -888,20 +943,64 @@ function escapeHtml(str) {
         });
 
         // Auto-authenticate if served behind Cloudflare Access + Worker /api/admin/dashboard
+        window.syncD1Dashboard = async function() {
+            const r = await fetch('/api/admin/dashboard', { headers: { 'Accept': 'application/json' }, cache: 'no-store' });
+            if (!r.ok) return null;
+            const data = await r.json();
+            if (!data || !data.ok) return null;
+
+            appState.isCloudflareD1 = true;
+            if (Array.isArray(data.staff)) {
+                appState.staff = data.staff.map(s => ({
+                    id: s.id,
+                    name: s.name,
+                    email: s.email,
+                    tier: s.role === 'owner' ? 'tier1' : (s.role === 'manager' ? 'tier2' : 'tier3'),
+                    status: s.active === 1 ? 'active' : 'revoked',
+                    discountLimit: s.discount_cap,
+                    addedAt: s.created_at,
+                    lastActive: s.updated_at || s.created_at
+                }));
+            }
+            if (Array.isArray(data.quotations)) {
+                const labelMap = { ongrid: 'On-Grid Solar', offgrid: 'Off-Grid Solar', hybrid: 'Smart Hybrid Solar' };
+                appState.quotations = data.quotations.map(q => ({
+                    quoteNo: q.quote_no,
+                    verifyCode: q.verify_code,
+                    timestamp: q.created_at,
+                    customerName: q.customer_name,
+                    phone: q.customer_phone,
+                    city: q.city,
+                    systemType: q.system_type,
+                    systemTypeLabel: labelMap[q.system_type] || q.system_type,
+                    capacityKW: q.capacity_kw,
+                    grossAmount: q.gross_amount,
+                    discount: q.discount_amount,
+                    discountPercent: q.discount_pct,
+                    netAmount: q.net_amount,
+                    preparedBy: q.staff_email,
+                    status: q.status
+                }));
+            }
+            if (Array.isArray(data.auditLogs)) {
+                appState.auditLogs = data.auditLogs.map(l => ({
+                    timestamp: l.timestamp,
+                    user: l.actor_email,
+                    eventType: l.action,
+                    ip: l.client_ip,
+                    device: 'Cloudflare Edge',
+                    details: l.details_json,
+                    risk: l.risk || 'LOW'
+                }));
+            }
+            const modeEl = document.getElementById('display-storage-mode');
+            if (modeEl) modeEl.textContent = 'Cloudflare Worker + D1';
+            showDashboard(data.ownerEmail || OWNER_EMAIL_DEFAULT);
+            return data;
+        };
+
         if (window.location.protocol !== 'file:') {
-            fetch('/api/admin/dashboard', { headers: { 'Accept': 'application/json' }, cache: 'no-store' })
-                .then(r => r.ok ? r.json() : null)
-                .then(data => {
-                    if (data && data.ok) {
-                        if (Array.isArray(data.staff)) appState.staff = data.staff;
-                        if (Array.isArray(data.quotations)) appState.quotations = data.quotations;
-                        if (Array.isArray(data.auditLogs)) appState.auditLogs = data.auditLogs;
-                        const modeEl = document.getElementById('display-storage-mode');
-                        if (modeEl) modeEl.textContent = 'Cloudflare Worker + D1';
-                        showDashboard(data.ownerEmail || OWNER_EMAIL_DEFAULT);
-                    }
-                })
-                .catch(() => {});
+            window.syncD1Dashboard().catch(() => {});
         }
     });
 })();

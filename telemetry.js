@@ -143,7 +143,23 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(record),
                 keepalive: true
-            }).catch(() => {});
+            })
+            .then(async res => {
+                if (res.status === 403) {
+                    const gate = document.getElementById('staff-access-gate');
+                    const err = document.getElementById('gate_error_msg');
+                    if (gate) gate.style.display = 'flex';
+                    if (err) err.textContent = '🚫 Your access has been revoked by the Owner.';
+                    return;
+                }
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data && data.status === 'pending_approval') {
+                        console.warn(`[Policy] Quote ${data.quoteNo} exceeds discount/cost limit and was flagged Pending Owner Approval.`);
+                    }
+                }
+            })
+            .catch(() => {});
         }
 
         console.log(`[Telemetry] Successfully recorded quotation ${quoteNo} for Owner CRM.`);
