@@ -142,8 +142,8 @@ export default {
             return jsonResponse({ ok: true, quote: q });
         }
 
-        // Protect /admin.html at the edge: only Owner role can even load the admin UI
-        if (path === '/admin.html' || path.startsWith('/api/admin')) {
+        // Protect /admin & /admin.html at the edge: only Owner role can even load the admin UI
+        if (path === '/admin' || path === '/admin.html' || path.startsWith('/api/admin')) {
             const auth = await authenticateRequest(request, env, true);
             if (auth.error) return auth.error;
 
