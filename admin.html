@@ -21,7 +21,7 @@
                 <p class="login-subtitle">Restricted to business owner and executive administrators. Manage staff permissions, inspect audit logs, and monitor company quotations.</p>
             </div>
             
-            <form id="owner-login-form" onsubmit="handleOwnerLogin(event)">
+            <form id="owner-login-form" data-on-submit="handleOwnerLogin(event)">
                 <div class="form-group">
                     <label for="owner_email" class="form-label">Owner Email Address</label>
                     <input type="email" id="owner_email" class="form-input" placeholder="owner@effisol.in" required autocomplete="off">
@@ -57,24 +57,24 @@
             </div>
             
             <nav class="sidebar-nav">
-                <button class="nav-item active" onclick="switchAdminTab('overview')">
+                <button class="nav-item active" data-on-click="switchAdminTab('overview')">
                     <span class="nav-icon">📊</span>
                     <span class="nav-label">Executive Overview</span>
                 </button>
-                <button class="nav-item" onclick="switchAdminTab('staff')">
+                <button class="nav-item" data-on-click="switchAdminTab('staff')">
                     <span class="nav-icon">👥</span>
                     <span class="nav-label">Staff & Approvals</span>
                     <span class="badge-count" id="nav-pending-badge" style="display: none;">0</span>
                 </button>
-                <button class="nav-item" onclick="switchAdminTab('register')">
+                <button class="nav-item" data-on-click="switchAdminTab('register')">
                     <span class="nav-icon">📜</span>
                     <span class="nav-label">Quotation Register</span>
                 </button>
-                <button class="nav-item" onclick="switchAdminTab('audit')">
+                <button class="nav-item" data-on-click="switchAdminTab('audit')">
                     <span class="nav-icon">🛡️</span>
                     <span class="nav-label">Security & IP Logs</span>
                 </button>
-                <button class="nav-item" onclick="switchAdminTab('settings')">
+                <button class="nav-item" data-on-click="switchAdminTab('settings')">
                     <span class="nav-icon">⚙️</span>
                     <span class="nav-label">Policies & Cloud Sync</span>
                 </button>
@@ -92,7 +92,7 @@
                     <a href="index.html" target="_blank" class="btn-subtle btn-open-studio">
                         ↗️ Open Proposal Studio
                     </a>
-                    <button class="btn-logout" onclick="handleOwnerLogout()">
+                    <button class="btn-logout" data-on-click="handleOwnerLogout()">
                         Sign Out
                     </button>
                 </div>
@@ -120,7 +120,7 @@
                         <span class="chip-label">Active Storage:</span>
                         <span class="chip-value highlight-cyan" id="display-storage-mode">Local Zero-Backend</span>
                     </div>
-                    <button class="btn-refresh" onclick="refreshAdminData()" title="Reload Live Data">
+                    <button class="btn-refresh" data-on-click="refreshAdminData()" title="Reload Live Data">
                         🔄 Refresh
                     </button>
                 </div>
@@ -136,7 +136,7 @@
                         <strong>Pending Employee Access Requests Waiting:</strong>
                         <span id="pending-banner-text">There are employee registration requests awaiting your authorization.</span>
                     </div>
-                    <button class="btn-banner-action" onclick="switchAdminTab('staff')">
+                    <button class="btn-banner-action" data-on-click="switchAdminTab('staff')">
                         Review & Approve Staff →
                     </button>
                 </div>
@@ -185,7 +185,7 @@
                     <div class="card-panel">
                         <div class="panel-header">
                             <h3 class="panel-title">Recent Quotation Stream</h3>
-                            <button class="btn-link" onclick="switchAdminTab('register')">View All →</button>
+                            <button class="btn-link" data-on-click="switchAdminTab('register')">View All →</button>
                         </div>
                         <div class="table-responsive">
                             <table class="data-table">
@@ -209,7 +209,7 @@
                     <div class="card-panel">
                         <div class="panel-header">
                             <h3 class="panel-title">Recent Security & Login Stream</h3>
-                            <button class="btn-link" onclick="switchAdminTab('audit')">View Audit Logs →</button>
+                            <button class="btn-link" data-on-click="switchAdminTab('audit')">View Audit Logs →</button>
                         </div>
                         <div class="table-responsive">
                             <table class="data-table">
@@ -238,7 +238,7 @@
                         <h2 class="section-title">Staff Access Control & Approvals</h2>
                         <p class="section-desc">Manage employee permissions, review pending access requests, and enforce the 3-Tier security hierarchy.</p>
                     </div>
-                    <button class="btn-primary" onclick="openAddStaffModal()">
+                    <button class="btn-primary" data-on-click="openAddStaffModal()">
                         + Add Pre-Approved Employee
                     </button>
                 </div>
@@ -316,7 +316,7 @@
                     <div class="panel-header">
                         <h3 class="panel-title">Authorized Staff Roster</h3>
                         <div class="panel-tools">
-                            <input type="text" id="staff-search-input" class="search-input" placeholder="Search staff name or email..." oninput="filterStaffTable()">
+                            <input type="text" id="staff-search-input" class="search-input" placeholder="Search staff name or email..." data-on-input="filterStaffTable()">
                         </div>
                     </div>
                     <div class="table-responsive">
@@ -349,7 +349,7 @@
                         <p class="section-desc">Audit trail of all proposals generated by staff with complete system details, price breakdown, and discount tracking.</p>
                     </div>
                     <div class="action-buttons-group">
-                        <button class="btn-secondary" onclick="exportRegisterCSV()">
+                        <button class="btn-secondary" data-on-click="exportRegisterCSV()">
                             📥 Export CSV Report
                         </button>
                     </div>
@@ -358,14 +358,14 @@
                 <!-- SEARCH & FILTER BAR -->
                 <div class="filter-bar">
                     <div class="search-box">
-                        <input type="text" id="quote-search-input" class="search-input" placeholder="Search by customer name, quote #, phone, or sales rep..." oninput="filterQuotationRegister()">
+                        <input type="text" id="quote-search-input" class="search-input" placeholder="Search by customer name, quote #, phone, or sales rep..." data-on-input="filterQuotationRegister()">
                     </div>
                     <div class="filter-pills">
-                        <button class="filter-pill active" onclick="setQuoteFilter('all', this)">All</button>
-                        <button class="filter-pill" onclick="setQuoteFilter('ongrid', this)">☀️ On-Grid</button>
-                        <button class="filter-pill" onclick="setQuoteFilter('offgrid', this)">🔋 Off-Grid</button>
-                        <button class="filter-pill" onclick="setQuoteFilter('hybrid', this)">⚡ Smart Hybrid</button>
-                        <button class="filter-pill" onclick="setQuoteFilter('high_discount', this)">⚠️ High Discounts (>5%)</button>
+                        <button class="filter-pill active" data-on-click="setQuoteFilter('all', this)">All</button>
+                        <button class="filter-pill" data-on-click="setQuoteFilter('ongrid', this)">☀️ On-Grid</button>
+                        <button class="filter-pill" data-on-click="setQuoteFilter('offgrid', this)">🔋 Off-Grid</button>
+                        <button class="filter-pill" data-on-click="setQuoteFilter('hybrid', this)">⚡ Smart Hybrid</button>
+                        <button class="filter-pill" data-on-click="setQuoteFilter('high_discount', this)">⚠️ High Discounts (>5%)</button>
                     </div>
                 </div>
 
@@ -404,10 +404,10 @@
                         <p class="section-desc">Tamper-evident log of staff logins, proposal downloads, discount anomalies, and security events with client IP tracking.</p>
                     </div>
                     <div class="action-buttons-group">
-                        <button class="btn-subtle" onclick="clearAuditLogs()">
+                        <button class="btn-subtle" data-on-click="clearAuditLogs()">
                             🗑️ Clear Old Logs
                         </button>
-                        <button class="btn-secondary" onclick="exportAuditLogsJSON()">
+                        <button class="btn-secondary" data-on-click="exportAuditLogsJSON()">
                             📥 Export Security Logs (JSON)
                         </button>
                     </div>
@@ -415,12 +415,12 @@
 
                 <!-- AUDIT FILTER BAR -->
                 <div class="filter-bar">
-                    <input type="text" id="audit-search-input" class="search-input" placeholder="Search by IP, email, or event type..." oninput="filterAuditLogs()">
+                    <input type="text" id="audit-search-input" class="search-input" placeholder="Search by IP, email, or event type..." data-on-input="filterAuditLogs()">
                     <div class="filter-pills">
-                        <button class="filter-pill active" onclick="setAuditFilter('all', this)">All Events</button>
-                        <button class="filter-pill" onclick="setAuditFilter('LOGIN', this)">🔑 Logins</button>
-                        <button class="filter-pill" onclick="setAuditFilter('PROPOSAL', this)">📄 Proposals</button>
-                        <button class="filter-pill" onclick="setAuditFilter('SECURITY', this)">⚠️ Security & Lockouts</button>
+                        <button class="filter-pill active" data-on-click="setAuditFilter('all', this)">All Events</button>
+                        <button class="filter-pill" data-on-click="setAuditFilter('LOGIN', this)">🔑 Logins</button>
+                        <button class="filter-pill" data-on-click="setAuditFilter('PROPOSAL', this)">📄 Proposals</button>
+                        <button class="filter-pill" data-on-click="setAuditFilter('SECURITY', this)">⚠️ Security & Lockouts</button>
                     </div>
                 </div>
 
@@ -486,7 +486,7 @@
                             <span class="form-hint">Universal staff access PIN passed to authorized employees.</span>
                         </div>
                         
-                        <button class="btn-primary" onclick="saveCompanyPolicies()">
+                        <button class="btn-primary" data-on-click="saveCompanyPolicies()">
                             💾 Save Company Policies
                         </button>
                     </div>
@@ -519,10 +519,10 @@
                         </div>
 
                         <div class="action-buttons-group">
-                            <button class="btn-primary" onclick="saveCloudConfig()">
+                            <button class="btn-primary" data-on-click="saveCloudConfig()">
                                 ⚡ Enable Cloud Sync
                             </button>
-                            <button class="btn-secondary" onclick="testCloudConnection()">
+                            <button class="btn-secondary" data-on-click="testCloudConnection()">
                                 Test Connection
                             </button>
                         </div>
@@ -542,10 +542,10 @@
         <div class="modal-card">
             <div class="modal-header">
                 <h3 class="modal-title" id="staff-modal-title">Add Pre-Approved Employee</h3>
-                <button class="modal-close" onclick="closeStaffModal()">✕</button>
+                <button class="modal-close" data-on-click="closeStaffModal()">✕</button>
             </div>
             
-            <form id="staff-form" onsubmit="handleSaveStaff(event)">
+            <form id="staff-form" data-on-submit="handleSaveStaff(event)">
                 <input type="hidden" id="staff-edit-id" value="">
                 
                 <div class="form-group mb-3">
@@ -577,7 +577,7 @@
                 </div>
 
                 <div class="modal-actions">
-                    <button type="button" class="btn-subtle" onclick="closeStaffModal()">Cancel</button>
+                    <button type="button" class="btn-subtle" data-on-click="closeStaffModal()">Cancel</button>
                     <button type="submit" class="btn-primary">Save Employee Record</button>
                 </div>
             </form>
@@ -589,13 +589,13 @@
         <div class="modal-card modal-lg">
             <div class="modal-header">
                 <h3 class="modal-title">Quotation Summary Breakdown</h3>
-                <button class="modal-close" onclick="closeProposalModal()">✕</button>
+                <button class="modal-close" data-on-click="closeProposalModal()">✕</button>
             </div>
             <div id="proposal-detail-body" class="proposal-detail-content">
                 <!-- Injected via JavaScript -->
             </div>
             <div class="modal-actions">
-                <button type="button" class="btn-primary" onclick="closeProposalModal()">Close</button>
+                <button type="button" class="btn-primary" data-on-click="closeProposalModal()">Close</button>
             </div>
         </div>
     </div>

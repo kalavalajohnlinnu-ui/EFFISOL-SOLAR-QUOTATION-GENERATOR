@@ -136,6 +136,16 @@
             localStorage.setItem(STORAGE_KEYS.AUDIT_LOGS, JSON.stringify(auditList));
         } catch (e) {}
 
+        // Sync to Cloudflare Worker + D1 backend when deployed (non-blocking)
+        if (window.location.protocol !== 'file:' && typeof fetch === 'function') {
+            fetch('/api/quotes', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(record),
+                keepalive: true
+            }).catch(() => {});
+        }
+
         console.log(`[Telemetry] Successfully recorded quotation ${quoteNo} for Owner CRM.`);
     }
 

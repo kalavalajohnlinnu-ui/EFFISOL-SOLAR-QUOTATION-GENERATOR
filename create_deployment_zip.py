@@ -8,6 +8,10 @@ files_to_pack = [
     'style.css',
     'script1.js',
     'telemetry.js',
+    'security_ui.js',
+    
+    # Netlify Edge Origin Guard
+    'netlify/edge-functions/access-guard.js',
     
     # Dedicated Owner CRM & Admin Command Center
     'admin.html',

@@ -1,0 +1,17 @@
+name = "effisol-proposal-studio"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "effisol-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+[vars]
+CF_ACCESS_TEAM_DOMAIN = "yourteam.cloudflareaccess.com"
+CF_ACCESS_AUD = "REPLACE_WITH_STAFF_APP_AUD"
+CF_ACCESS_ADMIN_AUD = "REPLACE_WITH_ADMIN_APP_AUD"

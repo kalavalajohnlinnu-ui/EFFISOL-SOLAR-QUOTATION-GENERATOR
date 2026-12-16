@@ -3874,26 +3874,41 @@ Option 2: 70% advance along with Purchase Order, 25% after delivery of solar pan
 
                 const tr = document.createElement('tr');
                 tr.innerHTML = `
-                    <td><input type="text" list="appliance_options" value="${row.desc || ''}" placeholder="Select or type appliance..." oninput="updateRowLive(${idx})" autocomplete="off" autocorrect="off" spellcheck="false"></td>
+                    <td><input type="text" list="appliance_options" value="${row.desc || ''}" placeholder="Select or type appliance..." data-load-input="${idx}" autocomplete="off" autocorrect="off" spellcheck="false"></td>
                     <td>
                         <div class="power-input-group">
-                            <input type="number" step="any" value="${power !== undefined && power !== '' ? power : ''}" placeholder="Rating" oninput="updateRowLive(${idx})" autocomplete="off" autocorrect="off" spellcheck="false">
-                            <select class="row-power-unit" onchange="handleRowUnitChange(${idx}, this.value)">
+                            <input type="number" step="any" value="${power !== undefined && power !== '' ? power : ''}" placeholder="Rating" data-load-input="${idx}" autocomplete="off" autocorrect="off" spellcheck="false">
+                            <select class="row-power-unit" data-load-unit="${idx}">
                                 <option value="W" ${unit === 'W' ? 'selected' : ''}>W</option>
                                 <option value="HP" ${unit === 'HP' ? 'selected' : ''}>HP</option>
                             </select>
                         </div>
                         <span class="hp-badge" style="${badgeText ? '' : 'display:none;'}">${badgeText}</span>
                     </td>
-                    <td><input type="number" value="${row.qty}" oninput="updateRowLive(${idx})" autocomplete="off" autocorrect="off" spellcheck="false"></td>
+                    <td><input type="number" value="${row.qty}" data-load-input="${idx}" autocomplete="off" autocorrect="off" spellcheck="false"></td>
                     <td><strong>${formatINR(totalW)}</strong></td>
-                    <td><input type="number" step="0.5" value="${row.sunny_hrs}" oninput="updateRowLive(${idx})" autocomplete="off" autocorrect="off" spellcheck="false"></td>
-                    <td><input type="number" step="0.5" value="${row.non_sunny_hrs}" oninput="updateRowLive(${idx})" autocomplete="off" autocorrect="off" spellcheck="false"></td>
+                    <td><input type="number" step="0.5" value="${row.sunny_hrs}" data-load-input="${idx}" autocomplete="off" autocorrect="off" spellcheck="false"></td>
+                    <td><input type="number" step="0.5" value="${row.non_sunny_hrs}" data-load-input="${idx}" autocomplete="off" autocorrect="off" spellcheck="false"></td>
                     <td><strong>${formatINR(energyWh)}</strong></td>
-                    <td><button type="button" class="btn-table-action" onclick="removeLoadRow(${idx})" title="Delete">✕</button></td>
+                    <td><button type="button" class="btn-table-action" data-load-remove="${idx}" title="Delete">✕</button></td>
                 `;
                 tbody.appendChild(tr);
             });
+            if (!tbody.dataset.cspDelegated) {
+                tbody.dataset.cspDelegated = '1';
+                tbody.addEventListener('input', function(e) {
+                    const el = e.target.closest('[data-load-input]');
+                    if (el) updateRowLive(parseInt(el.dataset.loadInput, 10));
+                });
+                tbody.addEventListener('change', function(e) {
+                    const el = e.target.closest('[data-load-unit]');
+                    if (el) handleRowUnitChange(parseInt(el.dataset.loadUnit, 10), el.value);
+                });
+                tbody.addEventListener('click', function(e) {
+                    const el = e.target.closest('[data-load-remove]');
+                    if (el) removeLoadRow(parseInt(el.dataset.loadRemove, 10));
+                });
+            }
         }
 
         function addLoadRow(unit = 'W') {

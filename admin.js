@@ -283,6 +283,10 @@ function showLoginOverlay() {
 // Handle Logout
 function handleOwnerLogout() {
     sessionStorage.removeItem(STORAGE_KEYS.OWNER_SESSION);
+    if (window.location.protocol === 'https:' && !window.location.hostname.endsWith('.netlify.app')) {
+        window.location.href = '/cdn-cgi/access/logout';
+        return;
+    }
     showLoginOverlay();
 }
 
@@ -291,7 +295,7 @@ function switchAdminTab(tabId) {
     document.querySelectorAll('.sidebar-nav .nav-item').forEach(btn => btn.classList.remove('active'));
     document.querySelectorAll('.tab-pane').forEach(pane => pane.classList.remove('active'));
 
-    const tabBtn = Array.from(document.querySelectorAll('.sidebar-nav .nav-item')).find(b => b.onclick.toString().includes(tabId));
+    const tabBtn = Array.from(document.querySelectorAll('.sidebar-nav .nav-item')).find(b => (b.dataset.onClick || '').includes(tabId));
     if (tabBtn) tabBtn.classList.add('active');
 
     const pane = document.getElementById(`tab-${tabId}`);
@@ -382,13 +386,13 @@ function renderPendingStaff() {
             </td>
             <td>
                 <div class="action-buttons-group">
-                    <button class="btn-sm btn-approve" onclick="approveStaffMember('${s.id}', 'tier3')">
+                    <button class="btn-sm btn-approve" data-action="approve-staff" data-id="${escapeHtml(s.id)}" data-tier="tier3">
                         ✓ Approve (Tier 3)
                     </button>
-                    <button class="btn-sm btn-approve" onclick="approveStaffMember('${s.id}', 'tier2')">
+                    <button class="btn-sm btn-approve" data-action="approve-staff" data-id="${escapeHtml(s.id)}" data-tier="tier2">
                         ⚡ Approve (Tier 2 Mgr)
                     </button>
-                    <button class="btn-sm btn-revoke" onclick="rejectStaffMember('${s.id}')">
+                    <button class="btn-sm btn-revoke" data-action="reject-staff" data-id="${escapeHtml(s.id)}">
                         ✕ Reject
                     </button>
                 </div>
@@ -423,17 +427,17 @@ function renderActiveStaff() {
                 <td>
                     <div class="action-buttons-group">
                         ${s.status === 'active' && s.tier !== 'tier1' ? `
-                            <button class="btn-sm btn-revoke" onclick="revokeStaffMember('${s.id}')" title="Revoke Access Immediately">
+                            <button class="btn-sm btn-revoke" data-action="revoke-staff" data-id="${escapeHtml(s.id)}" title="Revoke Access Immediately">
                                 🚫 Revoke
                             </button>
                         ` : ''}
                         ${s.status === 'revoked' ? `
-                            <button class="btn-sm btn-approve" onclick="reactivateStaffMember('${s.id}')" title="Restore Access">
+                            <button class="btn-sm btn-approve" data-action="reactivate-staff" data-id="${escapeHtml(s.id)}" title="Restore Access">
                                 ↺ Reactivate
                             </button>
                         ` : ''}
                         ${s.tier !== 'tier1' ? `
-                            <button class="btn-sm btn-subtle" onclick="deleteStaffMember('${s.id}')" title="Delete record permanently">
+                            <button class="btn-sm btn-subtle" data-action="delete-staff" data-id="${escapeHtml(s.id)}" title="Delete record permanently">
                                 🗑️
                             </button>
                         ` : '<span class="text-muted text-xs">Primary</span>'}
@@ -493,7 +497,7 @@ function renderQuotationRegister() {
             <td><strong class="text-green">${formatINR(q.netAmount)}</strong></td>
             <td>${escapeHtml(q.preparedBy)}</td>
             <td>
-                <button class="btn-sm btn-subtle" onclick="viewProposalModal('${q.quoteNo}')">
+                <button class="btn-sm btn-subtle" data-action="view-proposal" data-id="${escapeHtml(q.quoteNo)}">
                     👁️ View
                 </button>
             </td>
@@ -810,3 +814,94 @@ function escapeHtml(str) {
     if (!str) return '';
     return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
+
+// Strict CSP-Safe Declarative Event Dispatcher & Table Action Delegation
+(function initAdminCspBindings() {
+    const ACTION_MAP = {
+        handleOwnerLogin,
+        handleOwnerLogout,
+        handleSaveStaff,
+        switchAdminTab,
+        refreshAdminData,
+        openAddStaffModal,
+        closeStaffModal,
+        closeProposalModal,
+        exportRegisterCSV,
+        setQuoteFilter,
+        filterQuotationRegister,
+        filterStaffTable,
+        clearAuditLogs,
+        exportAuditLogsJSON,
+        filterAuditLogs,
+        setAuditFilter,
+        saveCompanyPolicies,
+        saveCloudConfig,
+        testCloudConnection
+    };
+
+    function runHandler(code, el, event) {
+        if (!code) return;
+        const match = code.trim().replace(/;$/, '').match(/^([a-zA-Z0-9_]+)\((.*)\)$/);
+        if (!match) return;
+        const fn = ACTION_MAP[match[1]];
+        if (typeof fn !== 'function') return;
+        const argsRaw = match[2].trim();
+        if (!argsRaw) {
+            fn.call(el);
+            return;
+        }
+        const args = argsRaw.split(',').map(a => {
+            const t = a.trim();
+            if (t === 'this') return el;
+            if (t === 'event') return event;
+            if ((t.startsWith("'") && t.endsWith("'")) || (t.startsWith('"') && t.endsWith('"'))) {
+                return t.slice(1, -1);
+            }
+            return t;
+        });
+        fn.apply(el, args);
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+        ['click', 'input', 'submit'].forEach(evtName => {
+            const attr = `data-on-${evtName}`;
+            document.querySelectorAll(`[${attr}]`).forEach(el => {
+                el.addEventListener(evtName, function (event) {
+                    runHandler(el.getAttribute(attr), el, event);
+                });
+            });
+        });
+
+        // Delegated actions for dynamic table buttons
+        document.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-action]');
+            if (!btn) return;
+            const action = btn.dataset.action;
+            const id = btn.dataset.id;
+            const tier = btn.dataset.tier;
+            if (action === 'approve-staff') approveStaffMember(id, tier);
+            if (action === 'reject-staff') deleteStaffMember(id);
+            if (action === 'revoke-staff') revokeStaffMember(id);
+            if (action === 'reactivate-staff') reactivateStaffMember(id);
+            if (action === 'delete-staff') deleteStaffMember(id);
+            if (action === 'view-proposal') viewProposalModal(id);
+        });
+
+        // Auto-authenticate if served behind Cloudflare Access + Worker /api/admin/dashboard
+        if (window.location.protocol !== 'file:') {
+            fetch('/api/admin/dashboard', { headers: { 'Accept': 'application/json' }, cache: 'no-store' })
+                .then(r => r.ok ? r.json() : null)
+                .then(data => {
+                    if (data && data.ok) {
+                        if (Array.isArray(data.staff)) appState.staff = data.staff;
+                        if (Array.isArray(data.quotations)) appState.quotations = data.quotations;
+                        if (Array.isArray(data.auditLogs)) appState.auditLogs = data.auditLogs;
+                        const modeEl = document.getElementById('display-storage-mode');
+                        if (modeEl) modeEl.textContent = 'Cloudflare Worker + D1';
+                        showDashboard(data.ownerEmail || OWNER_EMAIL_DEFAULT);
+                    }
+                })
+                .catch(() => {});
+        }
+    });
+})();

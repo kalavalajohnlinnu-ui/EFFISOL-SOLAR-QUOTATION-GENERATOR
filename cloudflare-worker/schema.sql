@@ -1,0 +1,62 @@
+-- EffiSol Solar Proposal Studio — Cloudflare D1 (SQLite) Schema
+-- Run via: wrangler d1 execute effisol-db --file=./schema.sql
+
+CREATE TABLE IF NOT EXISTS staff (
+    id TEXT PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('owner', 'manager', 'rep')),
+    discount_cap REAL NOT NULL DEFAULT 5.0,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pricing_rules (
+    system_type TEXT PRIMARY KEY CHECK (system_type IN ('ongrid', 'offgrid', 'hybrid')),
+    base_rate_per_kw REAL NOT NULL,
+    cost_floor_per_kw REAL NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quotes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    quote_no TEXT UNIQUE NOT NULL,
+    verify_code TEXT UNIQUE NOT NULL,
+    staff_email TEXT NOT NULL,
+    customer_name TEXT NOT NULL,
+    customer_phone TEXT,
+    city TEXT,
+    system_type TEXT NOT NULL,
+    capacity_kw REAL NOT NULL,
+    gross_amount REAL NOT NULL,
+    discount_amount REAL NOT NULL,
+    discount_pct REAL NOT NULL,
+    net_amount REAL NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('approved', 'pending_approval', 'rejected')),
+    client_ip TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+-- Insert-only, SHA-256 hash-chained audit trail
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    prev_hash TEXT NOT NULL,
+    row_hash TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    actor_email TEXT NOT NULL,
+    client_ip TEXT NOT NULL,
+    action TEXT NOT NULL,
+    details_json TEXT NOT NULL,
+    risk TEXT NOT NULL DEFAULT 'LOW'
+);
+
+-- Seed default pricing floors (customize before production)
+INSERT OR IGNORE INTO pricing_rules (system_type, base_rate_per_kw, cost_floor_per_kw, updated_at) VALUES
+    ('ongrid', 55000, 46000, datetime('now')),
+    ('offgrid', 75000, 63000, datetime('now')),
+    ('hybrid', 85000, 72000, datetime('now'));
+
+-- Seed initial Owner account (replace email with actual Owner email)
+INSERT OR IGNORE INTO staff (id, email, name, role, discount_cap, active, created_at, updated_at) VALUES
+    ('staff-owner-1', 'admin@effisol.in', 'Owner Admin', 'owner', 100.0, 1, datetime('now'), datetime('now'));

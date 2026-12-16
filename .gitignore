@@ -34,3 +34,9 @@
 !demo_style.css
 !demo_script.js
 !build_demo_and_package.py
+!security_ui.js
+!netlify/
+!netlify/edge-functions/
+!netlify/edge-functions/access-guard.js
+!cloudflare-worker/
+!cloudflare-worker/**
