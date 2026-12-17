@@ -1,5 +1,5 @@
 -- EffiSol Solar Proposal Studio — Cloudflare D1 (SQLite) Schema
--- Run via: wrangler d1 execute effisol-db --file=./schema.sql
+-- Run via: wrangler d1 execute effisol-db --remote --file=./schema.sql
 
 CREATE TABLE IF NOT EXISTS staff (
     id TEXT PRIMARY KEY,
@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS quotes (
     created_at TEXT NOT NULL
 );
 
--- Insert-only, SHA-256 hash-chained audit trail
+-- Insert-only, HMAC/SHA-256 hash-chained audit trail
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     prev_hash TEXT NOT NULL,
@@ -51,13 +51,29 @@ CREATE TABLE IF NOT EXISTS audit_log (
     risk TEXT NOT NULL DEFAULT 'LOW'
 );
 
--- Seed default pricing floors (customize before production)
+-- Prevent hash-chain forks under concurrent writes
+CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_prev_hash ON audit_log(prev_hash);
+
+-- Enforce append-only audit log at the SQLite engine level
+CREATE TRIGGER IF NOT EXISTS trg_audit_no_update
+BEFORE UPDATE ON audit_log
+BEGIN
+    SELECT RAISE(ABORT, 'audit_log is append-only: UPDATE forbidden');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_audit_no_delete
+BEFORE DELETE ON audit_log
+BEGIN
+    SELECT RAISE(ABORT, 'audit_log is append-only: DELETE forbidden');
+END;
+
+-- Seed default pricing floors
 INSERT OR IGNORE INTO pricing_rules (system_type, base_rate_per_kw, cost_floor_per_kw, updated_at) VALUES
     ('ongrid', 55000, 46000, datetime('now')),
     ('offgrid', 75000, 63000, datetime('now')),
     ('hybrid', 85000, 72000, datetime('now'));
 
--- Seed initial Owner account (replace email with actual Owner email)
+-- Seed initial Owner account
 INSERT OR IGNORE INTO staff (id, email, name, role, discount_cap, active, created_at, updated_at) VALUES
     ('staff-owner-1', 'admin@effisol.in', 'Owner Admin', 'owner', 100.0, 1, datetime('now'), datetime('now')),
     ('staff-owner-2', 'kalavalajohnlinnu@gmail.com', 'Primary Owner', 'owner', 100.0, 1, datetime('now'), datetime('now'));
