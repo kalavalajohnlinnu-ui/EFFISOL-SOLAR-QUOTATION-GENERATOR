@@ -23,22 +23,27 @@ CREATE TABLE IF NOT EXISTS quotes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     quote_no TEXT UNIQUE NOT NULL,
     verify_code TEXT UNIQUE NOT NULL,
+    idempotency_key TEXT UNIQUE,
     staff_email TEXT NOT NULL,
     customer_name TEXT NOT NULL,
+    masked_customer TEXT,
     customer_phone TEXT,
+    masked_phone TEXT,
     city TEXT,
     system_type TEXT NOT NULL,
     capacity_kw REAL NOT NULL,
+    components_summary TEXT,
     gross_amount REAL NOT NULL,
     discount_amount REAL NOT NULL,
     discount_pct REAL NOT NULL,
     net_amount REAL NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('approved', 'pending_approval', 'rejected')),
+    valid_until TEXT,
+    status TEXT NOT NULL CHECK (status IN ('approved', 'pending_approval', 'rejected', 'cancelled')),
     client_ip TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
 
--- Insert-only, HMAC/SHA-256 hash-chained audit trail
+-- Insert-only, HMAC-SHA256 hash-chained audit trail
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     prev_hash TEXT NOT NULL,
@@ -51,10 +56,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
     risk TEXT NOT NULL DEFAULT 'LOW'
 );
 
--- Prevent hash-chain forks under concurrent writes
 CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_prev_hash ON audit_log(prev_hash);
 
--- Enforce append-only audit log at the SQLite engine level
 CREATE TRIGGER IF NOT EXISTS trg_audit_no_update
 BEFORE UPDATE ON audit_log
 BEGIN
@@ -65,6 +68,13 @@ CREATE TRIGGER IF NOT EXISTS trg_audit_no_delete
 BEFORE DELETE ON audit_log
 BEGIN
     SELECT RAISE(ABORT, 'audit_log is append-only: DELETE forbidden');
+END;
+
+-- Enforce quote immutability except owner status transitions
+CREATE TRIGGER IF NOT EXISTS trg_quotes_no_delete
+BEFORE DELETE ON quotes
+BEGIN
+    SELECT RAISE(ABORT, 'quotes are immutable: DELETE forbidden');
 END;
 
 -- Seed default pricing floors

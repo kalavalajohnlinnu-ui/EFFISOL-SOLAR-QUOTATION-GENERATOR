@@ -719,23 +719,50 @@ function viewProposalModal(quoteNo) {
     if (!q) return;
 
     const modalBody = document.getElementById('proposal-detail-body');
-    modalBody.innerHTML = `
-        <div style="line-height: 1.8;">
-            <p><strong>Quotation Number:</strong> ${q.quoteNo}</p>
-            <p><strong>Date & Time:</strong> ${new Date(q.timestamp).toLocaleString('en-IN')}</p>
-            <p><strong>Customer Name:</strong> ${q.customerName}</p>
-            <p><strong>Customer Phone:</strong> ${q.phone || 'N/A'}</p>
-            <p><strong>Location / City:</strong> ${q.city || 'N/A'}</p>
-            <hr style="border: 0; border-top: 1px solid var(--border-color); margin: 0.75rem 0;">
-            <p><strong>System Category:</strong> ${q.systemTypeLabel} (${q.capacityKW} kW)</p>
-            <p><strong>Gross Quotation:</strong> ${formatINR(q.grossAmount)}</p>
-            <p><strong>Discount Applied:</strong> ${formatINR(q.discount)} (${q.discountPercent}%)</p>
-            <p><strong>Final Proposal Total:</strong> <strong class="text-green">${formatINR(q.netAmount)}</strong></p>
-            <hr style="border: 0; border-top: 1px solid var(--border-color); margin: 0.75rem 0;">
-            <p><strong>Prepared By:</strong> ${q.preparedBy} (${q.salesEmail || 'Sales Staff'})</p>
-            <p><strong>Audit Status:</strong> <span class="badge-status status-active">VERIFIED</span></p>
-        </div>
-    `;
+    modalBody.textContent = '';
+
+    const wrap = document.createElement('div');
+    wrap.style.lineHeight = '1.8';
+
+    const addRow = (label, val, extraClass = '') => {
+        const p = document.createElement('p');
+        const strong = document.createElement('strong');
+        strong.textContent = label + ' ';
+        p.appendChild(strong);
+        if (extraClass) {
+            const span = document.createElement('span');
+            span.className = extraClass;
+            span.textContent = val;
+            p.appendChild(span);
+        } else {
+            p.appendChild(document.createTextNode(val));
+        }
+        wrap.appendChild(p);
+    };
+
+    const addHr = () => {
+        const hr = document.createElement('hr');
+        hr.style.border = '0';
+        hr.style.borderTop = '1px solid var(--border-color)';
+        hr.style.margin = '0.75rem 0';
+        wrap.appendChild(hr);
+    };
+
+    addRow('Quotation Number:', String(q.quoteNo || ''));
+    addRow('Date & Time:', new Date(q.timestamp).toLocaleString('en-IN'));
+    addRow('Customer Name:', String(q.customerName || ''));
+    addRow('Customer Phone:', String(q.phone || 'N/A'));
+    addRow('Location / City:', String(q.city || 'N/A'));
+    addHr();
+    addRow('System Category:', `${q.systemTypeLabel || ''} (${q.capacityKW || 0} kW)`);
+    addRow('Gross Quotation:', formatINR(q.grossAmount));
+    addRow('Discount Applied:', `${formatINR(q.discount)} (${q.discountPercent}%)`);
+    addRow('Final Proposal Total:', formatINR(q.netAmount), 'text-green');
+    addHr();
+    addRow('Prepared By:', `${q.preparedBy || ''} (${q.salesEmail || 'Sales Staff'})`);
+    addRow('Status:', String(q.status || 'VERIFIED').toUpperCase(), 'badge-status status-active');
+
+    modalBody.appendChild(wrap);
 
     document.getElementById('proposal-detail-modal').style.display = 'flex';
 }

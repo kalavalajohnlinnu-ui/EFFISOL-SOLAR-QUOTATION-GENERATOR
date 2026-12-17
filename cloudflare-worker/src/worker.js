@@ -1,18 +1,20 @@
 // cloudflare-worker/src/worker.js
-// Single Cloudflare Worker: Deny-by-Default Auth, Server-Recomputed Pricing, HMAC Hash-Chained D1 Audit Log
+// Single Cloudflare Worker: Fail-Closed Auth, Server-Recomputed Pricing, Rate Limits, HMAC Hash-Chained D1 Audit Log
 
 const GENESIS_HASH = 'GENESIS_EFFISOL_2026';
+const OFFICIAL_PAYEE_LABEL = 'EffiSol Energy Solutions (Verify bank/UPI only on official company domain)';
 
 const SECURITY_HEADERS = {
     'X-Frame-Options': 'DENY',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
     'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
-    'Content-Security-Policy': "default-src 'self'; connect-src 'self'; style-src 'self' https://fonts.googleapis.com 'unsafe-inline'; font-src https://fonts.gstatic.com; script-src 'self'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none';"
+    'Content-Security-Policy': "default-src 'self'; connect-src 'self'; style-src 'self' https://fonts.googleapis.com 'unsafe-inline'; font-src https://fonts.gstatic.com; script-src 'self'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';"
 };
 
 let jwksCache = null;
-let jwksFetchedAt = 0;
+let jwksTimerFetchedAt = 0;
+let jwksForceFetchedAt = 0;
 
 function b64uToBytes(b64u) {
     const pad = '='.repeat((4 - (b64u.length % 4)) % 4);
@@ -27,42 +29,47 @@ function decodeJwtPart(b64u) {
     return JSON.parse(new TextDecoder().decode(b64uToBytes(b64u)));
 }
 
+function isConfigured(val) {
+    return typeof val === 'string' && val.trim().length > 0 && !val.startsWith('REPLACE_WITH_') && val !== 'yourteam.cloudflareaccess.com';
+}
+
 async function computeAuditHash(env, fieldsArray) {
+    if (!isConfigured(env.AUDIT_HMAC_SECRET)) {
+        throw new Error('Missing AUDIT_HMAC_SECRET');
+    }
     const payload = JSON.stringify(fieldsArray);
     const data = new TextEncoder().encode(payload);
-
-    if (env.AUDIT_HMAC_SECRET) {
-        const key = await crypto.subtle.importKey(
-            'raw',
-            new TextEncoder().encode(env.AUDIT_HMAC_SECRET),
-            { name: 'HMAC', hash: 'SHA-256' },
-            false,
-            ['sign']
-        );
-        const sig = await crypto.subtle.sign('HMAC', key, data);
-        return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
-    }
-
-    const digest = await crypto.subtle.digest('SHA-256', data);
-    return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+    const key = await crypto.subtle.importKey(
+        'raw',
+        new TextEncoder().encode(env.AUDIT_HMAC_SECRET),
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['sign']
+    );
+    const sig = await crypto.subtle.sign('HMAC', key, data);
+    return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
 async function getJwks(teamDomain, forceRefresh = false) {
     const now = Date.now();
-    if (!forceRefresh && jwksCache && now - jwksFetchedAt < 300000) return jwksCache;
-    // Throttle forced refreshes on unknown kid to at most once per 30s
-    if (forceRefresh && jwksCache && now - jwksFetchedAt < 30000) return jwksCache;
+    if (!forceRefresh && jwksCache && now - jwksTimerFetchedAt < 300000) {
+        return jwksCache;
+    }
+    if (forceRefresh && jwksCache && now - jwksForceFetchedAt < 30000) {
+        return jwksCache;
+    }
 
     const res = await fetch(`https://${teamDomain}/cdn-cgi/access/certs`);
     if (!res.ok) throw new Error('JWKS fetch failed');
     const data = await res.json();
     jwksCache = data.keys || [];
-    jwksFetchedAt = now;
+    jwksTimerFetchedAt = now;
+    if (forceRefresh) jwksForceFetchedAt = now;
     return jwksCache;
 }
 
 async function verifyAccessJwt(token, teamDomain, allowedAuds) {
-    if (!token || !teamDomain) return null;
+    if (!token || !isConfigured(teamDomain)) return null;
     const parts = token.split('.');
     if (parts.length !== 3) return null;
 
@@ -74,15 +81,15 @@ async function verifyAccessJwt(token, teamDomain, allowedAuds) {
         return null;
     }
 
-    // Pin RS256 and require kid, exp, iss, aud, email
-    if (header.alg !== 'RS256' || !header.kid) return null;
+    // Pin RS256, require kid, never follow header jku/x5u, require exp, iss, aud, email
+    if (header.alg !== 'RS256' || !header.kid || header.jku || header.x5u) return null;
     const nowSec = Math.floor(Date.now() / 1000);
     if (typeof payload.exp !== 'number' || payload.exp < nowSec) return null;
     if (payload.iss !== `https://${teamDomain}`) return null;
     if (!payload.email || typeof payload.email !== 'string') return null;
 
     const auds = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
-    if (!allowedAuds.some(a => a && !a.startsWith('REPLACE_WITH_') && auds.includes(a))) return null;
+    if (!allowedAuds.some(a => isConfigured(a) && auds.includes(a))) return null;
 
     let keys = await getJwks(teamDomain, false);
     let jwk = keys.find(k => k.kid === header.kid);
@@ -134,6 +141,18 @@ function normalizePath(rawPathname) {
     }
 }
 
+function maskName(name) {
+    const clean = String(name || '').trim();
+    if (!clean) return 'C***';
+    return clean.split(/\s+/).map(w => w.length <= 1 ? w : w[0] + '*'.repeat(Math.min(4, w.length - 1))).join(' ');
+}
+
+function maskPhone(phone) {
+    const digits = String(phone || '').replace(/\D/g, '');
+    if (digits.length < 4) return 'Not provided';
+    return '*'.repeat(Math.max(4, digits.length - 4)) + digits.slice(-4);
+}
+
 async function batchWithAudit(env, extraStatements, actorEmail, clientIp, action, detailsObj, risk = 'LOW') {
     for (let attempt = 0; attempt < 35; attempt++) {
         const lastRow = await env.DB.prepare('SELECT row_hash FROM audit_log ORDER BY id DESC LIMIT 1').first();
@@ -161,10 +180,13 @@ async function batchWithAudit(env, extraStatements, actorEmail, clientIp, action
 }
 
 async function authenticateRequest(request, env, requireAdminAud = false) {
+    // Fail closed if required security configuration is missing
+    if (!isConfigured(env.CF_ACCESS_TEAM_DOMAIN) || !isConfigured(env.CF_ACCESS_AUD) || !isConfigured(env.CF_ACCESS_ADMIN_AUD) || !isConfigured(env.AUDIT_HMAC_SECRET)) {
+        return { error: jsonResponse({ ok: false, error: 'Service Unavailable: Zero Trust Access or HMAC secret not configured.' }, 503) };
+    }
+
     const token = request.headers.get('Cf-Access-Jwt-Assertion');
-    const allowedAuds = requireAdminAud
-        ? [env.CF_ACCESS_ADMIN_AUD]
-        : [env.CF_ACCESS_AUD, env.CF_ACCESS_ADMIN_AUD];
+    const allowedAuds = requireAdminAud ? [env.CF_ACCESS_ADMIN_AUD] : [env.CF_ACCESS_AUD, env.CF_ACCESS_ADMIN_AUD];
 
     const claims = await verifyAccessJwt(token, env.CF_ACCESS_TEAM_DOMAIN, allowedAuds);
     if (!claims || !claims.email) {
@@ -174,8 +196,10 @@ async function authenticateRequest(request, env, requireAdminAud = false) {
     const email = String(claims.email).toLowerCase();
     const staff = await env.DB.prepare('SELECT * FROM staff WHERE LOWER(email) = ?').bind(email).first();
 
+    // Use CF-Connecting-IP only (never X-Forwarded-For)
+    const clientIp = request.headers.get('CF-Connecting-IP') || '0.0.0.0';
+
     if (!staff || staff.active !== 1) {
-        const clientIp = request.headers.get('CF-Connecting-IP') || '0.0.0.0';
         try {
             await batchWithAudit(env, [], email, clientIp, 'ACCESS_DENIED', { reason: 'Inactive or unlisted staff' }, 'HIGH');
         } catch {}
@@ -186,7 +210,7 @@ async function authenticateRequest(request, env, requireAdminAud = false) {
         return { error: jsonResponse({ ok: false, error: 'Forbidden: Owner role required.' }, 403) };
     }
 
-    return { staff, email, clientIp: request.headers.get('CF-Connecting-IP') || '0.0.0.0' };
+    return { staff, email, clientIp };
 }
 
 export default {
@@ -194,27 +218,54 @@ export default {
         const url = new URL(request.url);
         const normPath = normalizePath(url.pathname);
 
-        // 1. CSRF origin guard for state-changing API calls
+        // 1. Public Quote Verification Endpoint (ONLY exempt route, GET only, 128-bit random code)
+        if (normPath === '/api/verify' && request.method === 'GET') {
+            const code = (url.searchParams.get('code') || '').trim().toUpperCase();
+            if (!/^[A-F0-9]{32}$/.test(code)) {
+                return jsonResponse({ ok: false, error: 'Invalid 128-bit verification code format' }, 400);
+            }
+            const q = await env.DB.prepare(
+                'SELECT quote_no, masked_customer, masked_phone, system_type, capacity_kw, components_summary, net_amount, valid_until, status, created_at FROM quotes WHERE verify_code = ?'
+            ).bind(code).first();
+            if (!q) return jsonResponse({ ok: false, error: 'Quotation code not found' }, 404);
+
+            let effectiveStatus = q.status;
+            if (effectiveStatus === 'approved' && q.valid_until && new Date(q.valid_until).getTime() < Date.now()) {
+                effectiveStatus = 'expired';
+            }
+
+            return jsonResponse({
+                ok: true,
+                quote: {
+                    quote_no: q.quote_no,
+                    status: effectiveStatus,
+                    masked_customer: q.masked_customer,
+                    masked_phone: q.masked_phone,
+                    system_type: q.system_type,
+                    capacity_kw: q.capacity_kw,
+                    components_summary: q.components_summary,
+                    net_amount: q.net_amount,
+                    valid_until: q.valid_until,
+                    official_payee: OFFICIAL_PAYEE_LABEL,
+                    created_at: q.created_at
+                }
+            });
+        }
+
+        // 2. CSRF origin + Content-Type guard for state-changing API calls
         if (normPath.startsWith('/api/') && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) {
             if (!isSameOrigin(request)) {
                 return jsonResponse({ ok: false, error: 'Forbidden: Cross-origin write blocked.' }, 403);
             }
-        }
-
-        // 2. Public Quote Verification Endpoint (EXEMPT from Access JWT, GET only, 128-bit code)
-        if (normPath === '/api/verify' && request.method === 'GET') {
-            const code = (url.searchParams.get('code') || '').trim().toUpperCase();
-            if (!/^[A-F0-9]{12,32}$/.test(code)) {
-                return jsonResponse({ ok: false, error: 'Invalid verification code format' }, 400);
+            if (['POST', 'PUT', 'PATCH'].includes(request.method)) {
+                const ct = (request.headers.get('Content-Type') || '').toLowerCase();
+                if (!ct.includes('application/json')) {
+                    return jsonResponse({ ok: false, error: 'Unsupported Media Type: application/json required.' }, 415);
+                }
             }
-            const q = await env.DB.prepare(
-                'SELECT quote_no, system_type, capacity_kw, net_amount, status, created_at FROM quotes WHERE verify_code = ?'
-            ).bind(code).first();
-            if (!q) return jsonResponse({ ok: false, error: 'Quotation code not found' }, 404);
-            return jsonResponse({ ok: true, quote: q });
         }
 
-        // 3. Protect ALL /admin* routes (including /admin, /admin/, /%61dmin, /admin.html, /admin.js, /admin.css, /api/admin/*)
+        // 3. Protect ALL /admin* routes (Owner AUD + owner role required)
         const isAdminRoute = normPath === '/admin' || normPath.startsWith('/admin/') || normPath.startsWith('/admin.') || normPath.startsWith('/api/admin');
         if (isAdminRoute) {
             const auth = await authenticateRequest(request, env, true);
@@ -295,7 +346,7 @@ export default {
             if (normPath.startsWith('/api/admin/quotes/') && request.method === 'PATCH') {
                 const quoteNo = decodeURIComponent(url.pathname.split('/').pop());
                 const body = await request.json();
-                const status = ['approved', 'rejected', 'pending_approval'].includes(body.status) ? body.status : null;
+                const status = ['approved', 'rejected', 'pending_approval', 'cancelled'].includes(body.status) ? body.status : null;
                 if (!status) return jsonResponse({ ok: false, error: 'Invalid status' }, 400);
                 const stmt = env.DB.prepare('UPDATE quotes SET status = ? WHERE quote_no = ?').bind(status, quoteNo);
                 await batchWithAudit(env, [stmt], auth.email, auth.clientIp, 'QUOTE_STATUS_UPDATED', { quoteNo, status }, 'MEDIUM');
@@ -318,18 +369,17 @@ export default {
                 return jsonResponse({ ok: true, verifiedRows: rows.length, latestHash: expectedPrev });
             }
 
-            // Serve admin static assets only after Owner JWT + role check passed
             const adminAsset = await env.ASSETS.fetch(request);
             const h = new Headers(adminAsset.headers);
             Object.entries(SECURITY_HEADERS).forEach(([k, v]) => h.set(k, v));
             return new Response(adminAsset.body, { status: adminAsset.status, statusText: adminAsset.statusText, headers: h });
         }
 
-        // 4. Staff API Endpoints
-        if (normPath.startsWith('/api/')) {
-            const auth = await authenticateRequest(request, env, false);
-            if (auth.error) return auth.error;
+        // 4. All other routes (API + Static Assets) require valid Staff Access JWT + active=1 (Fail Closed)
+        const auth = await authenticateRequest(request, env, false);
+        if (auth.error) return auth.error;
 
+        if (normPath.startsWith('/api/')) {
             if (normPath === '/api/me' && request.method === 'GET') {
                 return jsonResponse({
                     ok: true,
@@ -343,22 +393,22 @@ export default {
                 });
             }
 
-            // Reps can read ONLY their own quotes
             if (normPath === '/api/quotes' && request.method === 'GET') {
                 const res = await env.DB.prepare(
-                    'SELECT quote_no, verify_code, customer_name, system_type, capacity_kw, gross_amount, discount_amount, discount_pct, net_amount, status, created_at FROM quotes WHERE LOWER(staff_email) = ? ORDER BY id DESC LIMIT 100'
+                    'SELECT quote_no, verify_code, customer_name, system_type, capacity_kw, gross_amount, discount_amount, discount_pct, net_amount, valid_until, status, created_at FROM quotes WHERE LOWER(staff_email) = ? ORDER BY id DESC LIMIT 100'
                 ).bind(auth.email).all();
                 return jsonResponse({ ok: true, quotes: res.results || [] });
             }
 
             if (normPath === '/api/quotes' && request.method === 'POST') {
                 const body = await request.json();
+
+                // Whitelisted fields only (mass-assignment protection)
                 const sysType = body.systemType;
                 if (!['ongrid', 'offgrid', 'hybrid'].includes(sysType)) {
                     return jsonResponse({ ok: false, error: 'Invalid systemType' }, 400);
                 }
 
-                // Strict finite & range validation (prevents NaN < floor === false bypass)
                 const capacityKw = Number(body.capacityKW);
                 const discount = body.discount === undefined || body.discount === '' ? 0 : Number(body.discount);
                 if (!Number.isFinite(capacityKw) || capacityKw < 0.5 || capacityKw > 5000) {
@@ -368,9 +418,41 @@ export default {
                     return jsonResponse({ ok: false, error: 'Invalid discount amount' }, 400);
                 }
 
-                // Recompute gross & net strictly on server from pricing_rules
+                // Idempotency check (prevents double-submit chain exhaustion)
+                const idempKey = body.idempotencyKey ? String(body.idempotencyKey).slice(0, 64) : null;
+                if (idempKey) {
+                    const existing = await env.DB.prepare(
+                        'SELECT quote_no, verify_code, gross_amount, discount_amount, discount_pct, net_amount, status FROM quotes WHERE idempotency_key = ? AND LOWER(staff_email) = ?'
+                    ).bind(idempKey, auth.email).first();
+                    if (existing) {
+                        return jsonResponse({
+                            ok: true,
+                            deduplicated: true,
+                            quoteNo: existing.quote_no,
+                            verifyCode: existing.verify_code,
+                            grossAmount: existing.gross_amount,
+                            discountAmount: existing.discount_amount,
+                            discountPct: existing.discount_pct,
+                            netAmount: existing.net_amount,
+                            status: existing.status
+                        });
+                    }
+                }
+
+                // Per-staff rate limit: max 10 quotes per minute
+                const oneMinAgo = new Date(Date.now() - 60000).toISOString();
+                const rateRow = await env.DB.prepare(
+                    'SELECT COUNT(*) AS cnt FROM quotes WHERE LOWER(staff_email) = ? AND created_at > ?'
+                ).bind(auth.email, oneMinAgo).first();
+                if (rateRow && rateRow.cnt >= 10) {
+                    return jsonResponse({ ok: false, error: 'Rate limit exceeded: max 10 quotes per minute.' }, 429);
+                }
+
+                // Pricing rule validation (fail closed if missing or non-finite)
                 const rule = await env.DB.prepare('SELECT * FROM pricing_rules WHERE system_type = ?').bind(sysType).first();
-                if (!rule) return jsonResponse({ ok: false, error: 'Pricing rule missing' }, 500);
+                if (!rule || !Number.isFinite(rule.base_rate_per_kw) || !Number.isFinite(rule.cost_floor_per_kw)) {
+                    return jsonResponse({ ok: false, error: 'Pricing rule unavailable' }, 500);
+                }
 
                 const gross = Math.round(capacityKw * rule.base_rate_per_kw);
                 const costFloor = Math.round(capacityKw * rule.cost_floor_per_kw);
@@ -380,6 +462,9 @@ export default {
 
                 const net = gross - discount;
                 const discountPct = gross > 0 ? Number(((discount / gross) * 100).toFixed(2)) : 0;
+                if (discountPct < 0 || discountPct > 100) {
+                    return jsonResponse({ ok: false, error: 'Discount percentage out of range (0-100)' }, 400);
+                }
 
                 const overCap = discountPct > auth.staff.discount_cap;
                 const belowFloor = net < costFloor;
@@ -387,27 +472,36 @@ export default {
                 const status = needsApproval ? 'pending_approval' : 'approved';
 
                 const year = new Date().getUTCFullYear();
-                const verifyCode = crypto.randomUUID().replace(/-/g, '').toUpperCase(); // Full 128-bit random
-                const shortSuffix = verifyCode.slice(0, 6);
-                const quoteNo = `EFF-${year}-${shortSuffix}`;
+                const verifyCode = crypto.randomUUID().replace(/-/g, '').toUpperCase(); // 128-bit random
+                const quoteNo = `EFF-${year}-${verifyCode.slice(0, 6)}`;
                 const now = new Date().toISOString();
+                const validUntil = body.validUntil ? String(body.validUntil).slice(0, 32) : new Date(Date.now() + 15 * 86400000).toISOString().slice(0, 10);
+
+                const custRaw = String(body.customerName || 'Customer').slice(0, 120);
+                const phoneRaw = String(body.phone || '').slice(0, 30);
+                const componentsSummary = String(body.componentsSummary || `${capacityKw} kW ${sysType}`).slice(0, 240);
 
                 const quoteStmt = env.DB.prepare(
-                    `INSERT INTO quotes (quote_no, verify_code, staff_email, customer_name, customer_phone, city, system_type, capacity_kw, gross_amount, discount_amount, discount_pct, net_amount, status, client_ip, created_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                    `INSERT INTO quotes (quote_no, verify_code, idempotency_key, staff_email, customer_name, masked_customer, customer_phone, masked_phone, city, system_type, capacity_kw, components_summary, gross_amount, discount_amount, discount_pct, net_amount, valid_until, status, client_ip, created_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
                 ).bind(
                     quoteNo,
                     verifyCode,
+                    idempKey,
                     auth.email,
-                    String(body.customerName || 'Customer').slice(0, 120),
-                    String(body.phone || '').slice(0, 30),
+                    custRaw,
+                    maskName(custRaw),
+                    phoneRaw,
+                    maskPhone(phoneRaw),
                     String(body.city || '').slice(0, 80),
                     sysType,
                     capacityKw,
+                    componentsSummary,
                     gross,
                     discount,
                     discountPct,
                     net,
+                    validUntil,
                     status,
                     auth.clientIp,
                     now
@@ -431,6 +525,8 @@ export default {
                     discountAmount: discount,
                     discountPct,
                     netAmount: net,
+                    validUntil,
+                    officialPayee: OFFICIAL_PAYEE_LABEL,
                     status,
                     overCap,
                     belowFloor
@@ -438,13 +534,6 @@ export default {
             }
 
             return jsonResponse({ ok: false, error: 'Not found' }, 404);
-        }
-
-        // 5. Deny-by-default for all static assets once Zero Trust Access AUD is configured
-        const accessConfigured = env.CF_ACCESS_AUD && !env.CF_ACCESS_AUD.startsWith('REPLACE_WITH_');
-        if (accessConfigured) {
-            const auth = await authenticateRequest(request, env, false);
-            if (auth.error) return auth.error;
         }
 
         const assetRes = await env.ASSETS.fetch(request);
