@@ -1,30 +1,21 @@
-// security_ui.js - Strict CSP-Safe Event Dispatcher, Sign-Out, Modals & Cloudflare Access Session Bridge
-// Eliminates all 'unsafe-inline' and 'unsafe-eval' requirements from index.html.
+// security_ui.js - Strict CSP-Safe Event Dispatcher, POST Logout & Google OIDC Session Bridge
+// Eliminates all 'unsafe-inline', 'unsafe-eval', and client-side PIN fallbacks.
 
 (function () {
     'use strict';
 
-    // 1. Strict Allowlisted Statement Executor (No eval, No new Function)
     function executeHandlerString(code, el, event) {
         if (!code) return;
         const statements = code.split(';').map(s => s.trim()).filter(Boolean);
 
         for (const stmt of statements) {
-            // Special case: onkeydown="if(event.key==='Enter') verifyStaffPIN()"
-            if (stmt.startsWith("if(event.key==='Enter')")) {
-                if (event && event.key === 'Enter' && typeof window.verifyStaffPIN === 'function') {
-                    window.verifyStaffPIN();
-                }
-                continue;
-            }
+            if (stmt.startsWith("if(event.key==='Enter')")) continue;
 
-            // Special case: this.dataset.manualOverride='true'
             if (stmt === "this.dataset.manualOverride='true'") {
                 if (el && el.dataset) el.dataset.manualOverride = 'true';
                 continue;
             }
 
-            // Standard function call: fnName(arg1, arg2, ...)
             const match = stmt.match(/^([a-zA-Z0-9_]+)\((.*)\)$/);
             if (!match) continue;
 
@@ -70,7 +61,6 @@
         });
     }
 
-    // 2. Privacy & Cookie Modals (moved out of inline <script>)
     window.openPrivacyModal = function (e) {
         if (e) e.preventDefault();
         const modal = document.getElementById('privacy-policy-modal');
@@ -90,42 +80,28 @@
         if (modal) modal.style.display = 'none';
     };
 
-    // 3. Cloudflare Access Sign-Out (/cdn-cgi/access/logout)
-    window.effisolCloudSignOut = function () {
+    // POST /auth/logout via fetch (form-action 'none' blocks HTML forms)
+    window.effisolCloudSignOut = async function () {
         try {
             if (typeof window.clearAllFormData === 'function') {
                 window.clearAllFormData();
             }
             sessionStorage.clear();
+            await fetch('/auth/logout', { method: 'POST', credentials: 'same-origin' });
         } catch (e) {}
-
-        // If served via HTTPS (Cloudflare Access / production domain), hit Cloudflare's logout endpoint
-        if (window.location.protocol === 'https:' && !window.location.hostname.endsWith('.netlify.app')) {
-            window.location.href = '/cdn-cgi/access/logout';
-            return;
-        }
-
-        // Local/staging fallback: lock the gate immediately
-        const gate = document.getElementById('staff-access-gate');
-        if (gate) gate.style.display = 'flex';
+        window.location.href = '/login';
     };
 
-    // 4. Cloudflare Worker /api/me Identity Bridge
-    async function checkCloudflareWorkerSession() {
-        if (window.location.protocol === 'file:') return;
+    async function checkWorkerSession() {
         try {
             const res = await fetch('/api/me', {
                 method: 'GET',
                 headers: { 'Accept': 'application/json' },
                 cache: 'no-store'
             });
-            if (res.status === 404) return; // Running on static Netlify/local without Worker API
 
-            if (res.status === 403) {
-                const gate = document.getElementById('staff-access-gate');
-                const err = document.getElementById('gate_error_msg');
-                if (gate) gate.style.display = 'flex';
-                if (err) err.textContent = '🚫 Access Revoked or Not Authorized. Contact the Business Owner.';
+            if (res.status === 401 || res.status === 403) {
+                window.location.href = '/login';
                 return;
             }
 
@@ -133,11 +109,6 @@
                 const data = await res.json();
                 if (data && data.authenticated && data.user) {
                     window.__EFFISOL_AUTH_USER = data.user;
-                    // Auto-unlock staff PIN gate because Cloudflare Access + D1 verified the user
-                    const gate = document.getElementById('staff-access-gate');
-                    if (gate) gate.style.display = 'none';
-
-                    // Show verified user badge in top bar if present
                     const badge = document.getElementById('cf-auth-user-badge');
                     if (badge) {
                         badge.textContent = `✓ ${data.user.email} (${data.user.role.toUpperCase()} • Max ${data.user.discount_cap}% Disc)`;
@@ -145,9 +116,7 @@
                     }
                 }
             }
-        } catch (e) {
-            // Static/offline mode — keep PIN gate active
-        }
+        } catch (e) {}
     }
 
     function initSecurityUI() {
@@ -156,7 +125,7 @@
         if (signOutBtn) {
             signOutBtn.addEventListener('click', window.effisolCloudSignOut);
         }
-        checkCloudflareWorkerSession();
+        checkWorkerSession();
     }
 
     if (document.readyState === 'loading') {

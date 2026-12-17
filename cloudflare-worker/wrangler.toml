@@ -16,6 +16,4 @@ database_name = "effisol-db"
 database_id = "05382d6d-c0cc-4a78-a8a2-5d53c287b936"
 
 [vars]
-CF_ACCESS_TEAM_DOMAIN = "yourteam.cloudflareaccess.com"
-CF_ACCESS_AUD = "REPLACE_WITH_STAFF_APP_AUD"
-CF_ACCESS_ADMIN_AUD = "REPLACE_WITH_ADMIN_APP_AUD"
+GOOGLE_CLIENT_ID = "REPLACE_WITH_GOOGLE_CLIENT_ID"

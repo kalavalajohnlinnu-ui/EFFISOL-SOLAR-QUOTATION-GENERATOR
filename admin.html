@@ -21,27 +21,17 @@
                 <p class="login-subtitle">Restricted to business owner and executive administrators. Manage staff permissions, inspect audit logs, and monitor company quotations.</p>
             </div>
             
-            <form id="owner-login-form" data-on-submit="handleOwnerLogin(event)">
-                <div class="form-group">
-                    <label for="owner_email" class="form-label">Owner Email Address</label>
-                    <input type="email" id="owner_email" class="form-input" placeholder="owner@effisol.in" required autocomplete="off">
-                </div>
-                
-                <div class="form-group">
-                    <label for="owner_master_pin" class="form-label">Master Security Key / PIN</label>
-                    <input type="password" id="owner_master_pin" class="form-input" placeholder="••••••••••••" required autocomplete="off">
-                </div>
-                
-                <button type="submit" class="btn-primary-glow btn-block" id="btn-owner-login">
-                    ⚡ Authenticate & Enter Command Center
-                </button>
-            </form>
+            <div style="margin: 1.5rem 0;">
+                <a href="/auth/start?returnTo=/admin" class="btn-primary-glow btn-block" id="btn-owner-login" style="text-align: center; text-decoration: none;">
+                    ⚡ Sign in with Google (Owner Only)
+                </a>
+            </div>
             
             <div id="login-error-alert" class="error-alert" style="display: none;"></div>
             
             <div class="login-footer">
-                <span>🔒 Zero-Knowledge Local Architecture</span> • 
-                <span>256-Bit Cryptographic Hash</span>
+                <span>🔒 Google OIDC + PKCE Verified</span> • 
+                <span>D1 __Host-session (2h TTL)</span>
             </div>
         </div>
     </div>

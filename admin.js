@@ -1,8 +1,7 @@
 // admin.js - EffiSol Owner Command Center Engine
 // Handles Owner Authentication, 3-Tier Staff Management, IP Audit Logs, and Serverless Quotation Register
 
-const OWNER_EMAIL_DEFAULT = 'admin@effisol.in';
-const OWNER_PIN_HASH = '5b948a7d65377f0a1c172d24d2d4807469a9dbd44588ff1a7d6a50e18146755a'; // Hash of EffiSol#2026
+const OWNER_EMAIL_DEFAULT = 'kalavalajohnlinnu@gmail.com';
 
 // Storage Keys
 const STORAGE_KEYS = {
@@ -236,34 +235,10 @@ function checkExistingSession() {
     showLoginOverlay();
 }
 
-// Handle Owner Login
-async function handleOwnerLogin(e) {
-    e.preventDefault();
-    const email = document.getElementById('owner_email').value.trim();
-    const pin = document.getElementById('owner_master_pin').value;
-    const alertEl = document.getElementById('login-error-alert');
-
-    const pinHash = await sha256(pin);
-
-    // Verify PIN against Master Hash (no plaintext comparison)
-    if (pinHash !== OWNER_PIN_HASH) {
-        alertEl.textContent = '❌ Access Denied: Invalid Master Security Key or Owner Email.';
-        alertEl.style.display = 'block';
-        logAuditEvent('AUTH_FAILED', email, 'Failed master PIN authentication attempt', 'HIGH');
-        return;
-    }
-
-    // Create session (2 hours)
-    const sessionData = {
-        authenticated: true,
-        email: email,
-        loginTime: new Date().toISOString(),
-        expiresAt: Date.now() + 2 * 60 * 60 * 1000
-    };
-    sessionStorage.setItem(STORAGE_KEYS.OWNER_SESSION, JSON.stringify(sessionData));
-
-    logAuditEvent('ADMIN_LOGIN', email, 'Owner successfully authenticated into Command Center', 'LOW');
-    showDashboard(email);
+// Handle Owner Login (Google OIDC via Worker only)
+function handleOwnerLogin(e) {
+    if (e) e.preventDefault();
+    window.location.href = '/auth/start?returnTo=/admin';
 }
 
 // Show Dashboard
@@ -280,14 +255,13 @@ function showLoginOverlay() {
     document.getElementById('admin-dashboard').style.display = 'none';
 }
 
-// Handle Logout
-function handleOwnerLogout() {
+// Handle Logout (POST /auth/logout)
+async function handleOwnerLogout() {
     sessionStorage.removeItem(STORAGE_KEYS.OWNER_SESSION);
-    if (window.location.protocol === 'https:' && !window.location.hostname.endsWith('.netlify.app')) {
-        window.location.href = '/cdn-cgi/access/logout';
-        return;
-    }
-    showLoginOverlay();
+    try {
+        await fetch('/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    } catch (e) {}
+    window.location.href = '/login';
 }
 
 // Switch Navigation Tabs

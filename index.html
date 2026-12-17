@@ -40,25 +40,6 @@
 </head>
 <body>
 
-    <div id="staff-access-gate">
-        <div class="gate-card">
-            <img src="effisol_logo_new.png" alt="EffiSol" class="gate-logo">
-            <div class="gate-badge">🔒 Restricted Personnel Only</div>
-            <h2 class="gate-title">EffiSol Staff Access</h2>
-            <p class="gate-subtitle">Enter your authorized staff access PIN to open the quotation engine.</p>
-            <div class="gate-input-wrapper">
-                <input type="password" id="staff_access_pin" aria-label="Staff Access Authorization PIN" class="gate-input" placeholder="••••••••" autocomplete="off" autocorrect="off" spellcheck="false" data-on-keydown="if(event.key==='Enter') verifyStaffPIN()">
-            </div>
-            <button type="button" class="btn-unlock-gate" data-on-click="verifyStaffPIN()">
-                ⚡ Verify & Unlock Studio
-            </button>
-            <p id="gate_error_msg" class="gate-error-text"></p>
-            <p class="gate-footer-note">
-                Security Policy: Unattended sessions auto-lock after 15 minutes of inactivity. Customer quotation data is never persisted to disk.
-            </p>
-        </div>
-    </div>
-
     <main id="main-content" role="main">
     <div id="landing-view" style="position: relative;">
 

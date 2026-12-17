@@ -1,8 +1,10 @@
 // cloudflare-worker/src/worker.js
-// Single Cloudflare Worker: Fail-Closed Auth, Server-Recomputed Pricing, Rate Limits, HMAC Hash-Chained D1 Audit Log
+// Single Cloudflare Worker: Google OIDC + PKCE, D1 __Host-session, Deny-by-Default, HMAC Hash-Chained Audit Log
 
 const GENESIS_HASH = 'GENESIS_EFFISOL_2026';
 const OFFICIAL_PAYEE_LABEL = 'EffiSol Energy Solutions (Verify bank/UPI only on official company domain)';
+const GOOGLE_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
+const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 
 const SECURITY_HEADERS = {
     'X-Frame-Options': 'DENY',
@@ -15,6 +17,16 @@ const SECURITY_HEADERS = {
 let jwksCache = null;
 let jwksTimerFetchedAt = 0;
 let jwksForceFetchedAt = 0;
+
+function isConfigured(val) {
+    return typeof val === 'string' && val.trim().length > 0 && !val.startsWith('REPLACE_WITH_');
+}
+
+function b64uEncode(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
 
 function b64uToBytes(b64u) {
     const pad = '='.repeat((4 - (b64u.length % 4)) % 4);
@@ -29,16 +41,41 @@ function decodeJwtPart(b64u) {
     return JSON.parse(new TextDecoder().decode(b64uToBytes(b64u)));
 }
 
-function isConfigured(val) {
-    return typeof val === 'string' && val.trim().length > 0 && !val.startsWith('REPLACE_WITH_') && val !== 'yourteam.cloudflareaccess.com';
+function randomBase64Url(byteLen = 32) {
+    const buf = new Uint8Array(byteLen);
+    crypto.getRandomValues(buf);
+    return b64uEncode(buf);
+}
+
+async function sha256Hex(str) {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+    return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function hmacSign(secret, dataStr) {
+    if (!isConfigured(secret)) throw new Error('Missing HMAC secret');
+    const key = await crypto.subtle.importKey(
+        'raw',
+        new TextEncoder().encode(secret),
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['sign']
+    );
+    const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(dataStr));
+    return b64uEncode(new Uint8Array(sig));
+}
+
+async function hmacVerify(secret, dataStr, sigB64u) {
+    const expected = await hmacSign(secret, dataStr);
+    if (expected.length !== sigB64u.length) return false;
+    let diff = 0;
+    for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ sigB64u.charCodeAt(i);
+    return diff === 0;
 }
 
 async function computeAuditHash(env, fieldsArray) {
-    if (!isConfigured(env.AUDIT_HMAC_SECRET)) {
-        throw new Error('Missing AUDIT_HMAC_SECRET');
-    }
+    if (!isConfigured(env.AUDIT_HMAC_SECRET)) throw new Error('Missing AUDIT_HMAC_SECRET');
     const payload = JSON.stringify(fieldsArray);
-    const data = new TextEncoder().encode(payload);
     const key = await crypto.subtle.importKey(
         'raw',
         new TextEncoder().encode(env.AUDIT_HMAC_SECRET),
@@ -46,21 +83,47 @@ async function computeAuditHash(env, fieldsArray) {
         false,
         ['sign']
     );
-    const sig = await crypto.subtle.sign('HMAC', key, data);
+    const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload));
     return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function getJwks(teamDomain, forceRefresh = false) {
-    const now = Date.now();
-    if (!forceRefresh && jwksCache && now - jwksTimerFetchedAt < 300000) {
-        return jwksCache;
+function parseCookies(cookieHeader) {
+    const out = {};
+    if (!cookieHeader) return out;
+    for (const part of cookieHeader.split(';')) {
+        const idx = part.indexOf('=');
+        if (idx > 0) {
+            const k = part.slice(0, idx).trim();
+            const v = part.slice(idx + 1).trim();
+            out[k] = v;
+        }
     }
-    if (forceRefresh && jwksCache && now - jwksForceFetchedAt < 30000) {
-        return jwksCache;
-    }
+    return out;
+}
 
-    const res = await fetch(`https://${teamDomain}/cdn-cgi/access/certs`);
-    if (!res.ok) throw new Error('JWKS fetch failed');
+// Strict origin-only returnTo validation (rejects //evil.com, /\evil.com, external URLs)
+function sanitizeReturnTo(raw, origin) {
+    if (!raw || typeof raw !== 'string') return '/';
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.startsWith('/\\') || trimmed.includes('\\')) {
+        return '/';
+    }
+    try {
+        const resolved = new URL(trimmed, origin);
+        if (resolved.origin !== origin) return '/';
+        return resolved.pathname + resolved.search;
+    } catch {
+        return '/';
+    }
+}
+
+async function getGoogleJwks(forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && jwksCache && now - jwksTimerFetchedAt < 300000) return jwksCache;
+    if (forceRefresh && jwksCache && now - jwksForceFetchedAt < 30000) return jwksCache;
+
+    const res = await fetch(GOOGLE_JWKS_URL);
+    if (!res.ok) throw new Error('Google JWKS fetch failed');
     const data = await res.json();
     jwksCache = data.keys || [];
     jwksTimerFetchedAt = now;
@@ -68,9 +131,9 @@ async function getJwks(teamDomain, forceRefresh = false) {
     return jwksCache;
 }
 
-async function verifyAccessJwt(token, teamDomain, allowedAuds) {
-    if (!token || !isConfigured(teamDomain)) return null;
-    const parts = token.split('.');
+async function verifyGoogleIdToken(idToken, expectedClientId, expectedNonce) {
+    if (!idToken || !isConfigured(expectedClientId)) return null;
+    const parts = idToken.split('.');
     if (parts.length !== 3) return null;
 
     let header, payload;
@@ -81,20 +144,18 @@ async function verifyAccessJwt(token, teamDomain, allowedAuds) {
         return null;
     }
 
-    // Pin RS256, require kid, never follow header jku/x5u, require exp, iss, aud, email
     if (header.alg !== 'RS256' || !header.kid || header.jku || header.x5u) return null;
     const nowSec = Math.floor(Date.now() / 1000);
     if (typeof payload.exp !== 'number' || payload.exp < nowSec) return null;
-    if (payload.iss !== `https://${teamDomain}`) return null;
-    if (!payload.email || typeof payload.email !== 'string') return null;
+    if (!['https://accounts.google.com', 'accounts.google.com'].includes(payload.iss)) return null;
+    if (payload.aud !== expectedClientId) return null;
+    if (!expectedNonce || payload.nonce !== expectedNonce) return null;
+    if (payload.email_verified !== true || !payload.email || !payload.sub) return null;
 
-    const auds = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
-    if (!allowedAuds.some(a => isConfigured(a) && auds.includes(a))) return null;
-
-    let keys = await getJwks(teamDomain, false);
+    let keys = await getGoogleJwks(false);
     let jwk = keys.find(k => k.kid === header.kid);
     if (!jwk) {
-        keys = await getJwks(teamDomain, true);
+        keys = await getGoogleJwks(true);
         jwk = keys.find(k => k.kid === header.kid);
     }
     if (!jwk) return null;
@@ -115,13 +176,26 @@ async function verifyAccessJwt(token, teamDomain, allowedAuds) {
     return ok ? payload : null;
 }
 
-function jsonResponse(body, status = 200) {
+function jsonResponse(body, status = 200, extraHeaders = {}) {
     return new Response(JSON.stringify(body), {
         status,
         headers: {
             'Content-Type': 'application/json; charset=utf-8',
-            'Cache-Control': 'no-store',
-            ...SECURITY_HEADERS
+            'Cache-Control': 'private, no-store',
+            ...SECURITY_HEADERS,
+            ...extraHeaders
+        }
+    });
+}
+
+function htmlResponse(html, status = 200, extraHeaders = {}) {
+    return new Response(html, {
+        status,
+        headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'private, no-store',
+            ...SECURITY_HEADERS,
+            ...extraHeaders
         }
     });
 }
@@ -153,6 +227,21 @@ function maskPhone(phone) {
     return '*'.repeat(Math.max(4, digits.length - 4)) + digits.slice(-4);
 }
 
+async function checkAuthRateLimit(env, ip) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const windowSec = 300; // 5 minutes, 30 requests per IP (supports shared mobile carrier IPs)
+    const row = await env.DB.prepare('SELECT window_start, count FROM auth_rate_limits WHERE ip = ?').bind(ip).first();
+    if (!row || nowSec - row.window_start > windowSec) {
+        await env.DB.prepare(
+            'INSERT INTO auth_rate_limits (ip, window_start, count) VALUES (?, ?, 1) ON CONFLICT(ip) DO UPDATE SET window_start = ?, count = 1'
+        ).bind(ip, nowSec, nowSec).run();
+        return true;
+    }
+    if (row.count >= 30) return false;
+    await env.DB.prepare('UPDATE auth_rate_limits SET count = count + 1 WHERE ip = ?').bind(ip).run();
+    return true;
+}
+
 async function batchWithAudit(env, extraStatements, actorEmail, clientIp, action, detailsObj, risk = 'LOW') {
     for (let attempt = 0; attempt < 35; attempt++) {
         const lastRow = await env.DB.prepare('SELECT row_hash FROM audit_log ORDER BY id DESC LIMIT 1').first();
@@ -179,46 +268,67 @@ async function batchWithAudit(env, extraStatements, actorEmail, clientIp, action
     throw new Error('audit chain busy');
 }
 
-async function authenticateRequest(request, env, requireAdminAud = false) {
-    // Fail closed if required security configuration is missing
-    if (!isConfigured(env.CF_ACCESS_TEAM_DOMAIN) || !isConfigured(env.CF_ACCESS_AUD) || !isConfigured(env.CF_ACCESS_ADMIN_AUD) || !isConfigured(env.AUDIT_HMAC_SECRET)) {
-        return { error: jsonResponse({ ok: false, error: 'Service Unavailable: Zero Trust Access or HMAC secret not configured.' }, 503) };
+async function authenticateSession(request, env) {
+    if (!isConfigured(env.GOOGLE_CLIENT_ID) || !isConfigured(env.GOOGLE_CLIENT_SECRET) || !isConfigured(env.AUDIT_HMAC_SECRET)) {
+        return { error: jsonResponse({ ok: false, error: 'Service Unavailable: Google OAuth or HMAC secret not configured.' }, 503) };
     }
 
-    const token = request.headers.get('Cf-Access-Jwt-Assertion');
-    const allowedAuds = requireAdminAud ? [env.CF_ACCESS_ADMIN_AUD] : [env.CF_ACCESS_AUD, env.CF_ACCESS_ADMIN_AUD];
-
-    const claims = await verifyAccessJwt(token, env.CF_ACCESS_TEAM_DOMAIN, allowedAuds);
-    if (!claims || !claims.email) {
-        return { error: jsonResponse({ ok: false, error: 'Unauthorized: Valid Cloudflare Access JWT required.' }, 401) };
+    const cookies = parseCookies(request.headers.get('Cookie'));
+    const rawToken = cookies['__Host-session'];
+    if (!rawToken || rawToken.length < 32) {
+        return { unauthenticated: true };
     }
 
-    const email = String(claims.email).toLowerCase();
-    const staff = await env.DB.prepare('SELECT * FROM staff WHERE LOWER(email) = ?').bind(email).first();
+    const tokenHash = await sha256Hex(rawToken);
+    const session = await env.DB.prepare('SELECT * FROM sessions WHERE token_hash = ?').bind(tokenHash).first();
+    if (!session) return { unauthenticated: true };
 
-    // Use CF-Connecting-IP only (never X-Forwarded-For)
+    // Enforce D1 expiry
+    if (new Date(session.expires_at).getTime() <= Date.now()) {
+        await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
+        return { unauthenticated: true };
+    }
+
+    const staff = await env.DB.prepare('SELECT * FROM staff WHERE id = ?').bind(session.staff_id).first();
     const clientIp = request.headers.get('CF-Connecting-IP') || '0.0.0.0';
 
     if (!staff || staff.active !== 1) {
-        try {
-            await batchWithAudit(env, [], email, clientIp, 'ACCESS_DENIED', { reason: 'Inactive or unlisted staff' }, 'HIGH');
-        } catch {}
+        await env.DB.prepare('DELETE FROM sessions WHERE staff_id = ?').bind(session.staff_id).run();
         return { error: jsonResponse({ ok: false, error: 'Access Revoked or Not Authorized.' }, 403) };
     }
 
-    if (requireAdminAud && staff.role !== 'owner') {
-        return { error: jsonResponse({ ok: false, error: 'Forbidden: Owner role required.' }, 403) };
-    }
+    return { staff, email: staff.email.toLowerCase(), clientIp, tokenHash };
+}
 
-    return { staff, email, clientIp };
+function renderLoginPage(errorMsg = '', returnTo = '/') {
+    const safeErr = errorMsg ? `<div style="background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.4);color:#fca5a5;padding:12px;border-radius:8px;margin-bottom:16px;font-size:14px;">${errorMsg.replace(/[<>&"]/g, '')}</div>` : '';
+    const href = `/auth/start?returnTo=${encodeURIComponent(returnTo)}`;
+    return htmlResponse(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EffiSol Portal — Sign In</title>
+</head>
+<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0e17;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;padding:24px;">
+  <div style="max-width:420px;width:100%;background:#111827;border:1px solid rgba(255,255,255,0.1);border-radius:16px;padding:32px;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,0.6);">
+    <div style="display:inline-block;background:rgba(56,189,248,0.12);color:#38bdf8;border:1px solid rgba(56,189,248,0.3);font-size:12px;font-weight:700;padding:4px 12px;border-radius:999px;margin-bottom:16px;">RESTRICTED ACCESS</div>
+    <h1 style="margin:0 0 8px;font-size:24px;">EffiSol Proposal Studio</h1>
+    <p style="margin:0 0 24px;color:#94a3b8;font-size:14px;line-height:1.5;">Sign in with your approved Google account (2-Step Verification required).</p>
+    ${safeErr}
+    <a href="${href}" style="display:inline-block;width:100%;box-sizing:border-box;background:linear-gradient(135deg,#38bdf8,#0284c7);color:#fff;text-decoration:none;font-weight:700;padding:14px 20px;border-radius:10px;font-size:15px;">Sign in with Google</a>
+    <p style="margin:20px 0 0;color:#64748b;font-size:12px;">Authorized personnel only. All logins and quotes are logged.</p>
+  </div>
+</body>
+</html>`, errorMsg ? 403 : 200);
 }
 
 export default {
     async fetch(request, env) {
         const url = new URL(request.url);
         const normPath = normalizePath(url.pathname);
+        const clientIp = request.headers.get('CF-Connecting-IP') || '0.0.0.0';
 
-        // 1. Public Quote Verification Endpoint (ONLY exempt route, GET only, 128-bit random code)
+        // 1. Public Quote Verification Endpoint (ONLY public business endpoint, GET only, 128-bit code)
         if (normPath === '/api/verify' && request.method === 'GET') {
             const code = (url.searchParams.get('code') || '').trim().toUpperCase();
             if (!/^[A-F0-9]{32}$/.test(code)) {
@@ -252,7 +362,184 @@ export default {
             });
         }
 
-        // 2. CSRF origin + Content-Type guard for state-changing API calls
+        // 2. Auth Routes (exact paths only)
+        if (normPath === '/login' && request.method === 'GET') {
+            if (!isConfigured(env.GOOGLE_CLIENT_ID) || !isConfigured(env.GOOGLE_CLIENT_SECRET) || !isConfigured(env.AUDIT_HMAC_SECRET)) {
+                return jsonResponse({ ok: false, error: 'Service Unavailable: Google OAuth or HMAC secret not configured.' }, 503);
+            }
+            const returnTo = sanitizeReturnTo(url.searchParams.get('returnTo'), url.origin);
+            return renderLoginPage('', returnTo);
+        }
+
+        if (normPath === '/auth/start' && request.method === 'GET') {
+            if (!isConfigured(env.GOOGLE_CLIENT_ID) || !isConfigured(env.GOOGLE_CLIENT_SECRET) || !isConfigured(env.AUDIT_HMAC_SECRET)) {
+                return jsonResponse({ ok: false, error: 'Service Unavailable: Auth not configured.' }, 503);
+            }
+            const allowed = await checkAuthRateLimit(env, clientIp);
+            if (!allowed) return jsonResponse({ ok: false, error: 'Too many login attempts. Try again in 5 minutes.' }, 429);
+
+            const returnTo = sanitizeReturnTo(url.searchParams.get('returnTo'), url.origin);
+            const state = randomBase64Url(24);
+            const nonce = randomBase64Url(24);
+            const codeVerifier = randomBase64Url(32);
+
+            const challengeDigest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(codeVerifier));
+            const codeChallenge = b64uEncode(new Uint8Array(challengeDigest));
+
+            const oauthPayload = b64uEncode(new TextEncoder().encode(JSON.stringify({
+                state,
+                nonce,
+                codeVerifier,
+                returnTo,
+                exp: Math.floor(Date.now() / 1000) + 300
+            })));
+            const oauthSig = await hmacSign(env.AUDIT_HMAC_SECRET, oauthPayload);
+            const oauthCookie = `__Host-oauth=${oauthPayload}.${oauthSig}; Secure; HttpOnly; Path=/; SameSite=Lax; Max-Age=300`;
+
+            const googleUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+            googleUrl.searchParams.set('client_id', env.GOOGLE_CLIENT_ID);
+            googleUrl.searchParams.set('redirect_uri', `${url.origin}/auth/callback`);
+            googleUrl.searchParams.set('response_type', 'code');
+            googleUrl.searchParams.set('scope', 'openid email profile');
+            googleUrl.searchParams.set('state', state);
+            googleUrl.searchParams.set('nonce', nonce);
+            googleUrl.searchParams.set('code_challenge', codeChallenge);
+            googleUrl.searchParams.set('code_challenge_method', 'S256');
+            googleUrl.searchParams.set('prompt', 'select_account');
+
+            return new Response(null, {
+                status: 302,
+                headers: {
+                    'Location': googleUrl.toString(),
+                    'Set-Cookie': oauthCookie,
+                    'Cache-Control': 'private, no-store',
+                    ...SECURITY_HEADERS
+                }
+            });
+        }
+
+        if (normPath === '/auth/callback' && request.method === 'GET') {
+            if (!isConfigured(env.GOOGLE_CLIENT_ID) || !isConfigured(env.GOOGLE_CLIENT_SECRET) || !isConfigured(env.AUDIT_HMAC_SECRET)) {
+                return jsonResponse({ ok: false, error: 'Service Unavailable: Auth not configured.' }, 503);
+            }
+            const allowed = await checkAuthRateLimit(env, clientIp);
+            if (!allowed) return jsonResponse({ ok: false, error: 'Too many login attempts.' }, 429);
+
+            const clearOauthCookie = '__Host-oauth=; Secure; HttpOnly; Path=/; SameSite=Lax; Max-Age=0';
+            const code = url.searchParams.get('code');
+            const stateParam = url.searchParams.get('state');
+            const cookies = parseCookies(request.headers.get('Cookie'));
+            const oauthRaw = cookies['__Host-oauth'];
+
+            if (!code || !stateParam || !oauthRaw || !oauthRaw.includes('.')) {
+                return renderLoginPage('Invalid or expired login session. Please try again.');
+            }
+
+            const [oauthPayload, oauthSig] = oauthRaw.split('.', 2);
+            const sigValid = await hmacVerify(env.AUDIT_HMAC_SECRET, oauthPayload, oauthSig);
+            if (!sigValid) {
+                return htmlResponse('Invalid OAuth state signature.', 403, { 'Set-Cookie': clearOauthCookie });
+            }
+
+            let oauthData;
+            try {
+                oauthData = JSON.parse(new TextDecoder().decode(b64uToBytes(oauthPayload)));
+            } catch {
+                return htmlResponse('Corrupt OAuth state.', 400, { 'Set-Cookie': clearOauthCookie });
+            }
+
+            if (!oauthData.exp || oauthData.exp < Math.floor(Date.now() / 1000) || oauthData.state !== stateParam) {
+                return htmlResponse('OAuth state expired or mismatched.', 403, { 'Set-Cookie': clearOauthCookie });
+            }
+
+            // Exchange authorization code + PKCE code_verifier for tokens
+            const tokenRes = await fetch(GOOGLE_TOKEN_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams({
+                    code,
+                    client_id: env.GOOGLE_CLIENT_ID,
+                    client_secret: env.GOOGLE_CLIENT_SECRET,
+                    redirect_uri: `${url.origin}/auth/callback`,
+                    grant_type: 'authorization_code',
+                    code_verifier: oauthData.codeVerifier
+                })
+            });
+
+            if (!tokenRes.ok) {
+                return htmlResponse('Google token exchange failed.', 401, { 'Set-Cookie': clearOauthCookie });
+            }
+            const tokenJson = await tokenRes.json();
+            const claims = await verifyGoogleIdToken(tokenJson.id_token, env.GOOGLE_CLIENT_ID, oauthData.nonce);
+            if (!claims) {
+                return htmlResponse('Invalid Google ID token.', 401, { 'Set-Cookie': clearOauthCookie });
+            }
+
+            const email = String(claims.email).toLowerCase();
+            const sub = String(claims.sub);
+            const staff = await env.DB.prepare('SELECT * FROM staff WHERE LOWER(email) = ?').bind(email).first();
+
+            if (!staff || staff.active !== 1) {
+                try {
+                    await batchWithAudit(env, [], email, clientIp, 'LOGIN_DENIED', { reason: 'Not in allowlist or revoked', sub }, 'HIGH');
+                } catch {}
+                return renderLoginPage(`Access Denied: ${email} is not approved. Contact the Owner.`, '/');
+            }
+
+            // Bind google_sub on first login; enforce match on all subsequent logins
+            const statements = [];
+            if (!staff.google_sub) {
+                statements.push(
+                    env.DB.prepare('UPDATE staff SET google_sub = ?, updated_at = ? WHERE id = ?')
+                        .bind(sub, new Date().toISOString(), staff.id)
+                );
+            } else if (staff.google_sub !== sub) {
+                await batchWithAudit(env, [], email, clientIp, 'LOGIN_SUB_MISMATCH', { expected: staff.google_sub, got: sub }, 'HIGH');
+                return renderLoginPage('Security Alert: Google account identity mismatch.', '/');
+            }
+
+            // Issue fresh 256-bit session token, store only SHA-256 hash in D1
+            const sessionToken = randomBase64Url(32);
+            const tokenHash = await sha256Hex(sessionToken);
+            const ttlMs = staff.role === 'owner' ? 2 * 3600 * 1000 : 12 * 3600 * 1000;
+            const nowIso = new Date().toISOString();
+            const expiresIso = new Date(Date.now() + ttlMs).toISOString();
+
+            statements.push(
+                env.DB.prepare(
+                    'INSERT INTO sessions (token_hash, staff_id, email, role, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+                ).bind(tokenHash, staff.id, email, staff.role, expiresIso, nowIso)
+            );
+
+            await batchWithAudit(env, statements, email, clientIp, 'USER_LOGIN', { role: staff.role, sub }, 'LOW');
+
+            const sessionCookie = `__Host-session=${sessionToken}; Secure; HttpOnly; Path=/; SameSite=Lax; Max-Age=${Math.floor(ttlMs / 1000)}`;
+            const headers = new Headers({
+                'Location': sanitizeReturnTo(oauthData.returnTo, url.origin),
+                'Cache-Control': 'private, no-store',
+                ...SECURITY_HEADERS
+            });
+            headers.append('Set-Cookie', clearOauthCookie);
+            headers.append('Set-Cookie', sessionCookie);
+
+            return new Response(null, { status: 302, headers });
+        }
+
+        if (normPath === '/auth/logout' && request.method === 'POST') {
+            if (!isSameOrigin(request)) {
+                return jsonResponse({ ok: false, error: 'Forbidden: Cross-origin logout blocked.' }, 403);
+            }
+            const cookies = parseCookies(request.headers.get('Cookie'));
+            const rawToken = cookies['__Host-session'];
+            if (rawToken && env.DB) {
+                const tokenHash = await sha256Hex(rawToken);
+                await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
+            }
+            const clearCookie = '__Host-session=; Secure; HttpOnly; Path=/; SameSite=Lax; Max-Age=0';
+            return jsonResponse({ ok: true }, 200, { 'Set-Cookie': clearCookie });
+        }
+
+        // 3. CSRF origin + Content-Type guard for state-changing API calls
         if (normPath.startsWith('/api/') && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) {
             if (!isSameOrigin(request)) {
                 return jsonResponse({ ok: false, error: 'Forbidden: Cross-origin write blocked.' }, 403);
@@ -265,14 +552,33 @@ export default {
             }
         }
 
-        // 3. Protect ALL /admin* routes (Owner AUD + owner role required)
+        // 4. Authenticate session for ALL protected routes (Deny by default!)
+        const auth = await authenticateSession(request, env);
+        if (auth.error) return auth.error;
+        if (auth.unauthenticated) {
+            if (normPath.startsWith('/api/')) {
+                return jsonResponse({ ok: false, error: 'Unauthorized: Sign in required.' }, 401);
+            }
+            const accept = request.headers.get('Accept') || '';
+            if (accept.includes('text/html') || normPath === '/' || normPath.endsWith('.html') || normPath === '/admin' || normPath === '/admin/') {
+                const dest = `/login?returnTo=${encodeURIComponent(url.pathname + url.search)}`;
+                return new Response(null, {
+                    status: 302,
+                    headers: { 'Location': dest, 'Cache-Control': 'private, no-store', ...SECURITY_HEADERS }
+                });
+            }
+            return jsonResponse({ ok: false, error: 'Unauthorized' }, 401);
+        }
+
+        // 5. Protect ALL /admin* routes (Owner role required)
         const isAdminRoute = normPath === '/admin' || normPath.startsWith('/admin/') || normPath.startsWith('/admin.') || normPath.startsWith('/api/admin');
         if (isAdminRoute) {
-            const auth = await authenticateRequest(request, env, true);
-            if (auth.error) return auth.error;
+            if (auth.staff.role !== 'owner') {
+                return jsonResponse({ ok: false, error: 'Forbidden: Owner role required.' }, 403);
+            }
 
             if (normPath === '/api/admin/dashboard' && request.method === 'GET') {
-                const staffRes = await env.DB.prepare('SELECT * FROM staff ORDER BY created_at DESC').all();
+                const staffRes = await env.DB.prepare('SELECT id, email, google_sub, name, role, discount_cap, active, created_at, updated_at FROM staff ORDER BY created_at DESC').all();
                 const quotesRes = await env.DB.prepare('SELECT * FROM quotes ORDER BY id DESC LIMIT 200').all();
                 const auditRes = await env.DB.prepare('SELECT * FROM audit_log ORDER BY id DESC LIMIT 200').all();
                 return jsonResponse({
@@ -319,11 +625,17 @@ export default {
                     return jsonResponse({ ok: false, error: 'Cannot revoke your own active Owner account.' }, 400);
                 }
 
-                const stmt = env.DB.prepare('UPDATE staff SET active = ?, role = ?, discount_cap = ?, updated_at = ? WHERE id = ?')
-                    .bind(active, role, discountCap, new Date().toISOString(), staffId);
+                const stmts = [
+                    env.DB.prepare('UPDATE staff SET active = ?, role = ?, discount_cap = ?, updated_at = ? WHERE id = ?')
+                        .bind(active, role, discountCap, new Date().toISOString(), staffId)
+                ];
+                if (active === 0) {
+                    // Instant session termination on revocation
+                    stmts.push(env.DB.prepare('DELETE FROM sessions WHERE staff_id = ?').bind(staffId));
+                }
 
                 await batchWithAudit(
-                    env, [stmt], auth.email, auth.clientIp,
+                    env, stmts, auth.email, auth.clientIp,
                     active ? 'STAFF_UPDATED' : 'STAFF_REVOKED',
                     { staffId, email: target.email, role, active },
                     active ? 'LOW' : 'HIGH'
@@ -338,8 +650,11 @@ export default {
                 if (target.email.toLowerCase() === auth.email) {
                     return jsonResponse({ ok: false, error: 'Cannot delete your own Owner account.' }, 400);
                 }
-                const stmt = env.DB.prepare('DELETE FROM staff WHERE id = ?').bind(staffId);
-                await batchWithAudit(env, [stmt], auth.email, auth.clientIp, 'STAFF_DELETED', { staffId, email: target.email }, 'MEDIUM');
+                const stmts = [
+                    env.DB.prepare('DELETE FROM sessions WHERE staff_id = ?').bind(staffId),
+                    env.DB.prepare('DELETE FROM staff WHERE id = ?').bind(staffId)
+                ];
+                await batchWithAudit(env, stmts, auth.email, auth.clientIp, 'STAFF_DELETED', { staffId, email: target.email }, 'MEDIUM');
                 return jsonResponse({ ok: true });
             }
 
@@ -372,13 +687,11 @@ export default {
             const adminAsset = await env.ASSETS.fetch(request);
             const h = new Headers(adminAsset.headers);
             Object.entries(SECURITY_HEADERS).forEach(([k, v]) => h.set(k, v));
+            h.set('Cache-Control', 'private, no-store');
             return new Response(adminAsset.body, { status: adminAsset.status, statusText: adminAsset.statusText, headers: h });
         }
 
-        // 4. All other routes (API + Static Assets) require valid Staff Access JWT + active=1 (Fail Closed)
-        const auth = await authenticateRequest(request, env, false);
-        if (auth.error) return auth.error;
-
+        // 6. Staff API Endpoints
         if (normPath.startsWith('/api/')) {
             if (normPath === '/api/me' && request.method === 'GET') {
                 return jsonResponse({
@@ -402,8 +715,6 @@ export default {
 
             if (normPath === '/api/quotes' && request.method === 'POST') {
                 const body = await request.json();
-
-                // Whitelisted fields only (mass-assignment protection)
                 const sysType = body.systemType;
                 if (!['ongrid', 'offgrid', 'hybrid'].includes(sysType)) {
                     return jsonResponse({ ok: false, error: 'Invalid systemType' }, 400);
@@ -418,7 +729,6 @@ export default {
                     return jsonResponse({ ok: false, error: 'Invalid discount amount' }, 400);
                 }
 
-                // Idempotency check (prevents double-submit chain exhaustion)
                 const idempKey = body.idempotencyKey ? String(body.idempotencyKey).slice(0, 64) : null;
                 if (idempKey) {
                     const existing = await env.DB.prepare(
@@ -439,7 +749,6 @@ export default {
                     }
                 }
 
-                // Per-staff rate limit: max 10 quotes per minute
                 const oneMinAgo = new Date(Date.now() - 60000).toISOString();
                 const rateRow = await env.DB.prepare(
                     'SELECT COUNT(*) AS cnt FROM quotes WHERE LOWER(staff_email) = ? AND created_at > ?'
@@ -448,7 +757,6 @@ export default {
                     return jsonResponse({ ok: false, error: 'Rate limit exceeded: max 10 quotes per minute.' }, 429);
                 }
 
-                // Pricing rule validation (fail closed if missing or non-finite)
                 const rule = await env.DB.prepare('SELECT * FROM pricing_rules WHERE system_type = ?').bind(sysType).first();
                 if (!rule || !Number.isFinite(rule.base_rate_per_kw) || !Number.isFinite(rule.cost_floor_per_kw)) {
                     return jsonResponse({ ok: false, error: 'Pricing rule unavailable' }, 500);
@@ -472,7 +780,7 @@ export default {
                 const status = needsApproval ? 'pending_approval' : 'approved';
 
                 const year = new Date().getUTCFullYear();
-                const verifyCode = crypto.randomUUID().replace(/-/g, '').toUpperCase(); // 128-bit random
+                const verifyCode = crypto.randomUUID().replace(/-/g, '').toUpperCase();
                 const quoteNo = `EFF-${year}-${verifyCode.slice(0, 6)}`;
                 const now = new Date().toISOString();
                 const validUntil = body.validUntil ? String(body.validUntil).slice(0, 32) : new Date(Date.now() + 15 * 86400000).toISOString().slice(0, 10);
@@ -485,60 +793,31 @@ export default {
                     `INSERT INTO quotes (quote_no, verify_code, idempotency_key, staff_email, customer_name, masked_customer, customer_phone, masked_phone, city, system_type, capacity_kw, components_summary, gross_amount, discount_amount, discount_pct, net_amount, valid_until, status, client_ip, created_at)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
                 ).bind(
-                    quoteNo,
-                    verifyCode,
-                    idempKey,
-                    auth.email,
-                    custRaw,
-                    maskName(custRaw),
-                    phoneRaw,
-                    maskPhone(phoneRaw),
-                    String(body.city || '').slice(0, 80),
-                    sysType,
-                    capacityKw,
-                    componentsSummary,
-                    gross,
-                    discount,
-                    discountPct,
-                    net,
-                    validUntil,
-                    status,
-                    auth.clientIp,
-                    now
+                    quoteNo, verifyCode, idempKey, auth.email, custRaw, maskName(custRaw), phoneRaw, maskPhone(phoneRaw),
+                    String(body.city || '').slice(0, 80), sysType, capacityKw, componentsSummary,
+                    gross, discount, discountPct, net, validUntil, status, auth.clientIp, now
                 );
 
                 await batchWithAudit(
-                    env,
-                    [quoteStmt],
-                    auth.email,
-                    auth.clientIp,
-                    'PROPOSAL_CREATED',
+                    env, [quoteStmt], auth.email, auth.clientIp, 'PROPOSAL_CREATED',
                     { quoteNo, verifyCode, sysType, capacityKw, gross, net, discountPct, overCap, belowFloor, status },
                     needsApproval ? 'HIGH' : 'LOW'
                 );
 
                 return jsonResponse({
-                    ok: true,
-                    quoteNo,
-                    verifyCode,
-                    grossAmount: gross,
-                    discountAmount: discount,
-                    discountPct,
-                    netAmount: net,
-                    validUntil,
-                    officialPayee: OFFICIAL_PAYEE_LABEL,
-                    status,
-                    overCap,
-                    belowFloor
+                    ok: true, quoteNo, verifyCode, grossAmount: gross, discountAmount: discount,
+                    discountPct, netAmount: net, validUntil, officialPayee: OFFICIAL_PAYEE_LABEL, status, overCap, belowFloor
                 });
             }
 
             return jsonResponse({ ok: false, error: 'Not found' }, 404);
         }
 
+        // 7. Protected Static Assets (sent with Cache-Control: private, no-store)
         const assetRes = await env.ASSETS.fetch(request);
         const newHeaders = new Headers(assetRes.headers);
         Object.entries(SECURITY_HEADERS).forEach(([k, v]) => newHeaders.set(k, v));
+        newHeaders.set('Cache-Control', 'private, no-store');
         return new Response(assetRes.body, {
             status: assetRes.status,
             statusText: assetRes.statusText,
