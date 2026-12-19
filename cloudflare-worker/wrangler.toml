@@ -16,4 +16,4 @@ database_name = "effisol-db"
 database_id = "05382d6d-c0cc-4a78-a8a2-5d53c287b936"
 
 [vars]
-GOOGLE_CLIENT_ID = "REPLACE_WITH_GOOGLE_CLIENT_ID"
+GOOGLE_CLIENT_ID = "241783788774-rgc3485e10hgs86jrgkq5ubbm56tjfo4.apps.googleusercontent.com"
