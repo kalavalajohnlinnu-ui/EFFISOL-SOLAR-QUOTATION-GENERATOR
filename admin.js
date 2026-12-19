@@ -44,7 +44,6 @@ function formatINR(val) {
 document.addEventListener('DOMContentLoaded', async () => {
     initLocalState();
     detectClientIP();
-    checkExistingSession();
 });
 
 // Initialize State with Realistic Initial Data if Empty
